@@ -25,7 +25,9 @@ jobs:
       - name: Unduh Model AI LaMa (lama_fp32.onnx)
         run: |
           mkdir -p app/src/main/assets/models
-          curl -fL --retry 3 -o app/src/main/assets/models/lama_fp32.onnx https://huggingface.co
+          curl -fL --retry 3 -o app/src/main/assets/models/lama_fp32.onnx \
+            https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx
+          echo "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6  app/src/main/assets/models/lama_fp32.onnx" | sha256sum -c -
 
       - name: Setup Gradle & Build APK
         uses: gradle/actions/setup-gradle@v4
@@ -33,7 +35,17 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Compile APK Debug (Siap Instal)
-        run: gradle assembleDebug --stacktrace
+        shell: bash
+        run: gradle assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Tampilkan penyebab gagal
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -E "^e: |^ERROR|error:|What went wrong" -A3 build.log | head -60 > errors.txt || true
+            cat errors.txt
+            echo "::error title=Penyebab build gagal::$(head -c 3500 errors.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          fi
 
       - name: Upload Hasil APK
         uses: actions/upload-artifact@v4
