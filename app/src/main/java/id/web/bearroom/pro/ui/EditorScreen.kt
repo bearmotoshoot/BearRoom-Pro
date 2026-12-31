@@ -43,8 +43,6 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.BlurOn
-import androidx.compose.material.icons.outlined.ChevronLeft
-import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Colorize
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Crop
@@ -58,9 +56,13 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Redo
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RotateLeft
+import androidx.compose.material.icons.outlined.RotateRight
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.Style
+import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Undo
@@ -68,6 +70,7 @@ import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.VerticalSplit
 import androidx.compose.material.icons.outlined.ViewCarousel
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -91,6 +94,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,12 +122,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import id.web.bearroom.pro.data.AiEngineMode
 import id.web.bearroom.pro.data.AspectRatioOption
 import id.web.bearroom.pro.data.ColorCalibrationState
 import id.web.bearroom.pro.data.CornerQuad
 import id.web.bearroom.pro.data.DetectedObjectType
 import id.web.bearroom.pro.data.LensBlurMode
 import id.web.bearroom.pro.data.MaskOperation
+import id.web.bearroom.pro.data.MaskPoint
 import id.web.bearroom.pro.data.MaskType
 import id.web.bearroom.pro.data.PhotoFlag
 import id.web.bearroom.pro.data.TextLayer
@@ -159,12 +165,15 @@ fun EditorScreen(
     var cropBeforeSnapshot by remember { mutableStateOf(state.activeEdit.crop) }
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
     val activeBrushPoints = remember { mutableStateListOf<Offset>() }
+    val activeMaskBrushPoints = remember { mutableStateListOf<Offset>() }
+    var maskDragTarget by remember { mutableIntStateOf(-1) }
     var cloneOffsetDx by remember { mutableFloatStateOf(0f) }
     var cloneOffsetDy by remember { mutableFloatStateOf(0f) }
     var targetDragChannel by remember { mutableIntStateOf(-1) }
     var targetDragStartSat by remember { mutableFloatStateOf(0f) }
     var targetDragStartY by remember { mutableFloatStateOf(0f) }
     var activeQuadCorner by remember { mutableIntStateOf(-1) }
+    var cropDragMode by remember { mutableIntStateOf(-1) }
 
     val shimmerAnim = rememberInfiniteTransition(label = "ai_shimmer")
     val shimmerProgress by shimmerAnim.animateFloat(
@@ -174,10 +183,35 @@ fun EditorScreen(
         label = "ai_shimmer_progress"
     )
 
-    val hist = remember(state.currentBitmap) {
-        state.currentBitmap?.let { ToneCurveMath.computeHistogram(it) }
-            ?: Triple(FloatArray(64), FloatArray(64), FloatArray(64))
+    val histSamples = remember(state.currentBitmap) {
+        state.currentBitmap?.let { ToneCurveMath.extractHistogramSamples(it) } ?: IntArray(0)
     }
+    val hist = remember(histSamples, state.activeEdit) {
+        ToneCurveMath.computeLiveHistogram(histSamples, state.activeEdit)
+    }
+
+    val photoRect = remember(state.currentBitmap, state.activeEdit.crop.quarterTurns, canvasSize, zoom, panX, panY) {
+        val bmp = state.currentBitmap
+        val vw = canvasSize.width.toFloat().coerceAtLeast(1f)
+        val vh = canvasSize.height.toFloat().coerceAtLeast(1f)
+        if (bmp == null) {
+            PhotoDisplayRect(0f, 0f, vw, vh)
+        } else {
+            val oddTurns = ((state.activeEdit.crop.quarterTurns % 2) + 2) % 2 == 1
+            val effW = (if (oddTurns) bmp.height else bmp.width).toFloat().coerceAtLeast(1f)
+            val effH = (if (oddTurns) bmp.width else bmp.height).toFloat().coerceAtLeast(1f)
+            val imgAspect = effW / effH
+            val viewAspect = vw / vh
+            val fitX = kotlin.math.min(1f, imgAspect / viewAspect)
+            val fitY = kotlin.math.min(1f, viewAspect / imgAspect)
+            val dispW = (vw * fitX * zoom).coerceAtLeast(1f)
+            val dispH = (vh * fitY * zoom).coerceAtLeast(1f)
+            val left = vw * 0.5f * (1f + panX) - dispW * 0.5f
+            val top = vh * 0.5f * (1f - panY) - dispH * 0.5f
+            PhotoDisplayRect(left, top, dispW, dispH)
+        }
+    }
+    val curPhotoRect by rememberUpdatedState(photoRect)
 
     LaunchedEffect(state.currentBitmap) {
         state.currentBitmap?.let { bmp ->
@@ -188,6 +222,16 @@ fun EditorScreen(
 
     LaunchedEffect(state.activeCubeLut) {
         renderer.setCubeLut(state.activeCubeLut)
+        glViewRef?.requestRender()
+    }
+
+    LaunchedEffect(state.maskAtlasBitmap) {
+        renderer.setMaskAtlasBitmap(state.maskAtlasBitmap)
+        glViewRef?.requestRender()
+    }
+
+    LaunchedEffect(state.subjectMaskBitmap) {
+        renderer.setSubjectMaskBitmap(state.subjectMaskBitmap)
         glViewRef?.requestRender()
     }
 
@@ -214,38 +258,80 @@ fun EditorScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(BearColors.CyanGlow.copy(alpha = 0.55f), BearColors.Background, BearColors.Background)
-                )
-            )
+            .background(BearColors.Background)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Bilah Atas Bersih & Minimalis (5 item inti ala Lightroom Mobile)
+        // Bilah Atas ala Lightroom Mobile (Kiri: Kembali + Info Foto, Kanan: Undo, Redo, Ekspor, Menu)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .padding(horizontal = 6.dp),
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
                 IconButton(onClick = { viewModel.backToWorkspace() }) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Ruang Kerja", tint = BearColors.TextPrimary)
                 }
-                IconButton(onClick = { viewModel.undo() }) {
-                    Icon(Icons.Outlined.Undo, "Urungkan", tint = BearColors.TextSecondary)
-                }
-                IconButton(onClick = { viewModel.redo() }) {
-                    Icon(Icons.Outlined.Redo, "Ulangi", tint = BearColors.TextSecondary)
+                state.activePhoto?.let { active ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { viewModel.toggleInfoOverlay() }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = active.displayName,
+                            color = BearColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Icon(
+                            Icons.Outlined.Info,
+                            "Info EXIF",
+                            tint = if (state.showInfoOverlay) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (state.photos.size > 1) {
+                    IconButton(onClick = { viewModel.toggleFilmstrip() }, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Outlined.ViewCarousel,
+                            "Filmstrip",
+                            tint = if (state.filmstripExpanded) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = { viewModel.undo() }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.Undo, "Urungkan", tint = BearColors.TextSecondary, modifier = Modifier.size(20.dp))
+                }
+                IconButton(onClick = { viewModel.redo() }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.Redo, "Ulangi", tint = BearColors.TextSecondary, modifier = Modifier.size(20.dp))
+                }
+                Button(
+                    onClick = { viewModel.openSingleExportSheet() },
+                    colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
+                    modifier = Modifier.height(32.dp),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Ekspor", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
                 Box {
-                    IconButton(onClick = { showOverflowMenu = true }) {
-                        Icon(Icons.Outlined.MoreVert, "Menu Lainnya", tint = BearColors.TextPrimary)
+                    IconButton(onClick = { showOverflowMenu = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.MoreVert, "Menu Lainnya", tint = BearColors.TextPrimary, modifier = Modifier.size(20.dp))
                     }
                     DropdownMenu(
                         expanded = showOverflowMenu,
@@ -301,26 +387,18 @@ fun EditorScreen(
                         )
                     }
                 }
-                Button(
-                    onClick = { viewModel.openSingleExportSheet() },
-                    colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
-                    modifier = Modifier.height(34.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text("Ekspor", color = BearColors.Background, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
             }
         }
 
-        // Kanvas Tengah (~62% tinggi layar)
+        // Kanvas Tengah (~60% tinggi layar ala Lightroom)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.62f)
+                .weight(0.60f)
                 .background(BearColors.Background)
                 .onSizeChanged { canvasSize = it }
-                .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode) {
-                    if (state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode) return@pointerInput
+                .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode, state.tapSelectActive) {
+                    if (state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode || state.tapSelectActive) return@pointerInput
                     detectTransformGestures { _, pan, gestureZoom, _ ->
                         if (state.activeTab == EditorTab.CROP) {
                             val cur = state.activeEdit.crop
@@ -393,8 +471,8 @@ fun EditorScreen(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .graphicsLayer {
-                                    translationX = (layer.x * canvasSize.width) - 60f
-                                    translationY = (layer.y * canvasSize.height) - 18f
+                                    translationX = photoRect.toScreenX(layer.x) - 60f
+                                    translationY = photoRect.toScreenY(layer.y) - 18f
                                     rotationZ = layer.rotationDeg
                                 }
                                 .then(
@@ -416,9 +494,8 @@ fun EditorScreen(
                         .fillMaxSize()
                         .pointerInput(state.currentBitmap) {
                             detectTapGestures { offset ->
-                                val nx = (offset.x / size.width).coerceIn(0f, 1f)
-                                val ny = (offset.y / size.height).coerceIn(0f, 1f)
-                                viewModel.pickWhiteBalanceAt(nx, ny)
+                                val r = curPhotoRect
+                                viewModel.pickWhiteBalanceAt(r.toNormX(offset.x), r.toNormY(offset.y))
                             }
                         }
                 ) {
@@ -429,8 +506,8 @@ fun EditorScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 48.dp)
-                            .clip(RoundedCornerShape(100.dp))
+                            .padding(top = 14.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(BearColors.PrimaryCyan)
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
@@ -445,9 +522,8 @@ fun EditorScreen(
                         .pointerInput(state.currentBitmap) {
                             detectDragGestures(
                                 onDragStart = { start ->
-                                    val nx = (start.x / size.width).coerceIn(0f, 1f)
-                                    val ny = (start.y / size.height).coerceIn(0f, 1f)
-                                    val chIdx = viewModel.sampleTargetHslChannel(nx, ny)
+                                    val r = curPhotoRect
+                                    val chIdx = viewModel.sampleTargetHslChannel(r.toNormX(start.x), r.toNormY(start.y))
                                     targetDragChannel = chIdx
                                     targetDragStartY = start.y
                                     targetDragStartSat = state.activeEdit.colorMixer.asArray()[chIdx].saturation
@@ -471,15 +547,15 @@ fun EditorScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 48.dp)
-                            .clip(RoundedCornerShape(100.dp))
+                            .padding(top = 14.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(BearColors.PrimaryCyan)
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
             }
 
-            // Overlay Garis Geser Split Before/After
+            // Overlay Garis Geser Split Before/After (terkunci akurat ke area foto)
             if (state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP && !state.wbPickMode && !state.targetColorPickMode) {
                 Canvas(
                     modifier = Modifier
@@ -487,14 +563,14 @@ fun EditorScreen(
                         .pointerInput(Unit) {
                             detectDragGestures { change, _ ->
                                 change.consume()
-                                splitPos = (change.position.x / size.width).coerceIn(0.08f, 0.92f)
+                                splitPos = curPhotoRect.toNormX(change.position.x).coerceIn(0.05f, 0.95f)
                             }
                         }
                 ) {
-                    val x = splitPos * size.width
-                    drawLine(BearColors.PrimaryCyan, Offset(x, 0f), Offset(x, size.height), strokeWidth = 3f)
-                    drawCircle(BearColors.Background, radius = 20f, center = Offset(x, size.height * 0.5f))
-                    drawCircle(BearColors.PrimaryCyan, radius = 20f, center = Offset(x, size.height * 0.5f), style = Stroke(3f))
+                    val x = photoRect.toScreenX(splitPos)
+                    drawLine(BearColors.PrimaryCyan, Offset(x, photoRect.top.coerceAtLeast(0f)), Offset(x, (photoRect.top + photoRect.height).coerceAtMost(size.height)), strokeWidth = 3f)
+                    drawCircle(BearColors.Background, radius = 18f, center = Offset(x, size.height * 0.5f))
+                    drawCircle(BearColors.PrimaryCyan, radius = 18f, center = Offset(x, size.height * 0.5f), style = Stroke(3f))
                 }
             }
 
@@ -507,21 +583,20 @@ fun EditorScreen(
                             if (state.isInpainting) return@pointerInput
                             if (state.healMode == HealMode.TAP_OBJECT) {
                                 detectTapGestures { offset ->
-                                    val nx = (offset.x / size.width).coerceIn(0f, 1f)
-                                    val ny = (offset.y / size.height).coerceIn(0f, 1f)
-                                    viewModel.tapToRemoveObject(nx, ny)
+                                    val r = curPhotoRect
+                                    viewModel.tapToRemoveObject(r.toNormX(offset.x), r.toNormY(offset.y))
                                 }
                             } else if (state.healMode == HealMode.CLONE_STAMP && (state.clonePickingSource || state.cloneSourceNx < 0f)) {
                                 detectTapGestures { offset ->
-                                    val nx = (offset.x / size.width).coerceIn(0f, 1f)
-                                    val ny = (offset.y / size.height).coerceIn(0f, 1f)
-                                    viewModel.setCloneSource(nx, ny)
+                                    val r = curPhotoRect
+                                    viewModel.setCloneSource(r.toNormX(offset.x), r.toNormY(offset.y))
                                 }
                             } else if (state.healMode == HealMode.CLONE_STAMP) {
                                 detectDragGestures(
                                     onDragStart = { start ->
-                                        val dstNx = (start.x / size.width).coerceIn(0f, 1f)
-                                        val dstNy = (start.y / size.height).coerceIn(0f, 1f)
+                                        val r = curPhotoRect
+                                        val dstNx = r.toNormX(start.x)
+                                        val dstNy = r.toNormY(start.y)
                                         cloneOffsetDx = state.cloneSourceNx - dstNx
                                         cloneOffsetDy = state.cloneSourceNy - dstNy
                                         viewModel.pushCloneUndoSnapshot()
@@ -529,8 +604,9 @@ fun EditorScreen(
                                     },
                                     onDrag = { change, _ ->
                                         change.consume()
-                                        val dstNx = (change.position.x / size.width).coerceIn(0f, 1f)
-                                        val dstNy = (change.position.y / size.height).coerceIn(0f, 1f)
+                                        val r = curPhotoRect
+                                        val dstNx = r.toNormX(change.position.x)
+                                        val dstNy = r.toNormY(change.position.y)
                                         val srcNx = (dstNx + cloneOffsetDx).coerceIn(0f, 1f)
                                         val srcNy = (dstNy + cloneOffsetDy).coerceIn(0f, 1f)
                                         viewModel.applyCloneStampStroke(srcNx, srcNy, dstNx, dstNy)
@@ -548,31 +624,33 @@ fun EditorScreen(
                                     },
                                     onDragEnd = {
                                         val bmp = state.currentBitmap
-                                        if (bmp != null && activeBrushPoints.isNotEmpty() && canvasSize.width > 0 && canvasSize.height > 0) {
+                                        val r = curPhotoRect
+                                        if (bmp != null && activeBrushPoints.isNotEmpty() && r.width > 1f && r.height > 1f) {
                                             val mask = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
                                             val mc = AndroidCanvas(mask)
-                                            val sx = bmp.width.toFloat() / canvasSize.width
-                                            val sy = bmp.height.toFloat() / canvasSize.height
+                                            val scaleBmp = bmp.width.toFloat() / r.width
                                             val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
                                                 color = AndroidColor.WHITE
                                                 style = AndroidPaint.Style.STROKE
-                                                strokeWidth = state.eraseBrushSize * sx * 1.4f
+                                                strokeWidth = state.eraseBrushSize * scaleBmp * 1.4f
                                                 strokeCap = AndroidPaint.Cap.ROUND
                                                 strokeJoin = AndroidPaint.Join.ROUND
                                             }
                                             if (activeBrushPoints.size == 1) {
                                                 val p = activeBrushPoints.first()
-                                                mc.drawCircle(p.x * sx, p.y * sy, paint.strokeWidth / 2f, AndroidPaint(paint).apply { style = AndroidPaint.Style.FILL })
+                                                mc.drawCircle(r.toNormX(p.x) * bmp.width, r.toNormY(p.y) * bmp.height, paint.strokeWidth / 2f, AndroidPaint(paint).apply { style = AndroidPaint.Style.FILL })
                                             } else {
                                                 val path = android.graphics.Path()
                                                 activeBrushPoints.forEachIndexed { idx, pt ->
-                                                    if (idx == 0) path.moveTo(pt.x * sx, pt.y * sy)
-                                                    else path.lineTo(pt.x * sx, pt.y * sy)
+                                                    val bx = r.toNormX(pt.x) * bmp.width
+                                                    val by = r.toNormY(pt.y) * bmp.height
+                                                    if (idx == 0) path.moveTo(bx, by)
+                                                    else path.lineTo(bx, by)
                                                 }
                                                 mc.drawPath(path, paint)
                                             }
                                             activeBrushPoints.clear()
-                                            // Langsung otomatis jalankan inferensi AI (lama_fp32.onnx) saat jari diangkat
+                                            // Langsung otomatis jalankan inferensi AI (MI-GAN v2 / Cloudflare) saat jari diangkat
                                             viewModel.autoEraseWithMask(mask)
                                         } else {
                                             activeBrushPoints.clear()
@@ -584,8 +662,8 @@ fun EditorScreen(
                         }
                 ) {
                     if (state.healMode == HealMode.CLONE_STAMP && state.cloneSourceNx >= 0f && state.cloneSourceNy >= 0f) {
-                        val sx = state.cloneSourceNx * size.width
-                        val sy = state.cloneSourceNy * size.height
+                        val sx = photoRect.toScreenX(state.cloneSourceNx)
+                        val sy = photoRect.toScreenY(state.cloneSourceNy)
                         drawCircle(BearColors.PrimaryCyan, radius = 14f, center = Offset(sx, sy), style = Stroke(2.2f))
                         drawLine(BearColors.PrimaryCyan, Offset(sx - 20f, sy), Offset(sx + 20f, sy), strokeWidth = 1.6f)
                         drawLine(BearColors.PrimaryCyan, Offset(sx, sy - 20f), Offset(sx, sy + 20f), strokeWidth = 1.6f)
@@ -602,13 +680,12 @@ fun EditorScreen(
                             style = Stroke(width = state.eraseBrushSize, cap = StrokeCap.Round, join = StrokeJoin.Round)
                         )
                     }
-                    // Animasi kilau/loading singkat di atas area coretan atau objek terpilih
                     val bounds = state.activeEraseBounds
                     if (state.isInpainting && bounds != null) {
-                        val bx = bounds.left * size.width
-                        val by = bounds.top * size.height
-                        val bw = ((bounds.right - bounds.left) * size.width).coerceAtLeast(36f)
-                        val bh = ((bounds.bottom - bounds.top) * size.height).coerceAtLeast(36f)
+                        val bx = photoRect.toScreenX(bounds.left)
+                        val by = photoRect.toScreenY(bounds.top)
+                        val bw = ((bounds.right - bounds.left) * photoRect.width).coerceAtLeast(36f)
+                        val bh = ((bounds.bottom - bounds.top) * photoRect.height).coerceAtLeast(36f)
                         val sweepX = bx + (bw + 60f) * shimmerProgress - 30f
                         drawRect(
                             brush = Brush.linearGradient(
@@ -633,18 +710,19 @@ fun EditorScreen(
                 }
             }
 
-            // Overlay Interaktif Bingkai Potong / Transform Perspektif 4 Sudut
+            // Overlay Interaktif Bingkai Potong / Transform Perspektif 4 Sudut (akurat pada batas foto)
             if (state.activeTab == EditorTab.CROP) {
                 val crop = state.activeEdit.crop
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(crop.useQuadTransform, crop.left, crop.top, crop.right, crop.bottom) {
+                        .pointerInput(crop.useQuadTransform, crop.aspectRatio) {
                             if (crop.useQuadTransform) {
                                 detectDragGestures(
                                     onDragStart = { start ->
-                                        val px = start.x / size.width
-                                        val py = start.y / size.height
+                                        val rect = curPhotoRect
+                                        val px = rect.toNormX(start.x)
+                                        val py = rect.toNormY(start.y)
                                         val q = state.activeEdit.crop.quad
                                         val pts = listOf(
                                             Offset(q.tlX, q.tlY),
@@ -653,7 +731,7 @@ fun EditorScreen(
                                             Offset(q.blX, q.blY)
                                         )
                                         var best = -1
-                                        var bestDist = 0.12f
+                                        var bestDist = 0.14f
                                         pts.forEachIndexed { idx, p ->
                                             val d = kotlin.math.hypot((p.x - px).toDouble(), (p.y - py).toDouble()).toFloat()
                                             if (d < bestDist) { bestDist = d; best = idx }
@@ -663,8 +741,9 @@ fun EditorScreen(
                                     onDrag = { change, _ ->
                                         change.consume()
                                         if (activeQuadCorner < 0) return@detectDragGestures
-                                        val nx = (change.position.x / size.width).coerceIn(0f, 1f)
-                                        val ny = (change.position.y / size.height).coerceIn(0f, 1f)
+                                        val rect = curPhotoRect
+                                        val nx = rect.toNormX(change.position.x)
+                                        val ny = rect.toNormY(change.position.y)
                                         viewModel.updateEdit { e ->
                                             val q = e.crop.quad
                                             val nextQ = when (activeQuadCorner) {
@@ -680,43 +759,78 @@ fun EditorScreen(
                                     onDragCancel = { activeQuadCorner = -1 }
                                 )
                             } else {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    val dx = dragAmount.x / size.width
-                                    val dy = dragAmount.y / size.height
-                                    val cur = state.activeEdit.crop
-                                    val px = change.position.x / size.width
-                                    val py = change.position.y / size.height
-                                    val edge = 0.08f
-                                    val nearLeft = kotlin.math.abs(px - cur.left) < edge
-                                    val nearRight = kotlin.math.abs(px - cur.right) < edge
-                                    val nearTop = kotlin.math.abs(py - cur.top) < edge
-                                    val nearBot = kotlin.math.abs(py - cur.bottom) < edge
-                                    viewModel.updateEdit {
-                                        val c = it.crop
-                                        var l = c.left; var t = c.top; var r = c.right; var b = c.bottom
-                                        if (nearLeft) l = (l + dx).coerceIn(0f, r - 0.18f)
-                                        if (nearRight) r = (r + dx).coerceIn(l + 0.18f, 1f)
-                                        if (nearTop) t = (t + dy).coerceIn(0f, b - 0.18f)
-                                        if (nearBot) b = (b + dy).coerceIn(t + 0.18f, 1f)
-                                        if (!nearLeft && !nearRight && !nearTop && !nearBot) {
-                                            val w = r - l; val h = b - t
-                                            l = (l + dx).coerceIn(0f, 1f - w)
-                                            t = (t + dy).coerceIn(0f, 1f - h)
-                                            r = l + w; b = t + h
+                                detectDragGestures(
+                                    onDragStart = { start ->
+                                        val rect = curPhotoRect
+                                        val px = rect.toNormX(start.x)
+                                        val py = rect.toNormY(start.y)
+                                        val cur = state.activeEdit.crop
+                                        val edge = 0.10f
+                                        var mask = 0
+                                        if (kotlin.math.abs(px - cur.left) < edge) mask = mask or 1
+                                        if (kotlin.math.abs(py - cur.top) < edge) mask = mask or 2
+                                        if (kotlin.math.abs(px - cur.right) < edge) mask = mask or 4
+                                        if (kotlin.math.abs(py - cur.bottom) < edge) mask = mask or 8
+                                        if (mask == 0) mask = 16
+                                        cropDragMode = mask
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        val rect = curPhotoRect
+                                        val dx = dragAmount.x / rect.width.coerceAtLeast(1f)
+                                        val dy = dragAmount.y / rect.height.coerceAtLeast(1f)
+                                        val mode = cropDragMode
+                                        if (mode <= 0) return@detectDragGestures
+                                        viewModel.updateEdit {
+                                            val c = it.crop
+                                            var l = c.left; var t = c.top; var r = c.right; var b = c.bottom
+                                            if (mode == 16) {
+                                                val w = r - l; val h = b - t
+                                                l = (l + dx).coerceIn(0f, 1f - w)
+                                                t = (t + dy).coerceIn(0f, 1f - h)
+                                                r = l + w; b = t + h
+                                            } else {
+                                                if ((mode and 1) != 0) l = (l + dx).coerceIn(0f, r - 0.15f)
+                                                if ((mode and 4) != 0) r = (r + dx).coerceIn(l + 0.15f, 1f)
+                                                if ((mode and 2) != 0) t = (t + dy).coerceIn(0f, b - 0.15f)
+                                                if ((mode and 8) != 0) b = (b + dy).coerceIn(t + 0.15f, 1f)
+                                                val lockedRatio = c.aspectRatio.ratio
+                                                if (lockedRatio != null) {
+                                                    val imgAspect = (rect.width / rect.height.coerceAtLeast(1f)).coerceAtLeast(0.1f)
+                                                    val normRatio = lockedRatio / imgAspect
+                                                    if ((mode and 5) != 0) {
+                                                        val w = (r - l).coerceAtLeast(0.15f)
+                                                        val targetH = (w / normRatio).coerceIn(0.15f, 1f)
+                                                        if ((mode and 2) != 0) t = (b - targetH).coerceIn(0f, b - 0.15f)
+                                                        else b = (t + targetH).coerceIn(t + 0.15f, 1f)
+                                                        val finalH = b - t
+                                                        val finalW = (finalH * normRatio).coerceIn(0.15f, 1f)
+                                                        if ((mode and 1) != 0) l = (r - finalW).coerceIn(0f, r - 0.15f)
+                                                        else r = (l + finalW).coerceIn(l + 0.15f, 1f)
+                                                    } else {
+                                                        val h = (b - t).coerceAtLeast(0.15f)
+                                                        val targetW = (h * normRatio).coerceIn(0.15f, 1f)
+                                                        val cx = (l + r) * 0.5f
+                                                        l = (cx - targetW * 0.5f).coerceIn(0f, 1f - targetW)
+                                                        r = l + targetW
+                                                    }
+                                                }
+                                            }
+                                            it.copy(crop = c.copy(left = l, top = t, right = r, bottom = b))
                                         }
-                                        it.copy(crop = c.copy(left = l, top = t, right = r, bottom = b))
-                                    }
-                                }
+                                    },
+                                    onDragEnd = { cropDragMode = -1 },
+                                    onDragCancel = { cropDragMode = -1 }
+                                )
                             }
                         }
                 ) {
                     if (crop.useQuadTransform) {
                         val q = crop.quad
-                        val p0 = Offset(q.tlX * size.width, q.tlY * size.height)
-                        val p1 = Offset(q.trX * size.width, q.trY * size.height)
-                        val p2 = Offset(q.brX * size.width, q.brY * size.height)
-                        val p3 = Offset(q.blX * size.width, q.blY * size.height)
+                        val p0 = Offset(photoRect.toScreenX(q.tlX), photoRect.toScreenY(q.tlY))
+                        val p1 = Offset(photoRect.toScreenX(q.trX), photoRect.toScreenY(q.trY))
+                        val p2 = Offset(photoRect.toScreenX(q.brX), photoRect.toScreenY(q.brY))
+                        val p3 = Offset(photoRect.toScreenX(q.blX), photoRect.toScreenY(q.blY))
                         val quadPath = Path().apply {
                             moveTo(p0.x, p0.y)
                             lineTo(p1.x, p1.y)
@@ -730,17 +844,17 @@ fun EditorScreen(
                             drawCircle(BearColors.PrimaryCyan, radius = 14f, center = pt, style = Stroke(3f))
                         }
                     } else {
-                        val l = crop.left * size.width
-                        val t = crop.top * size.height
-                        val r = crop.right * size.width
-                        val b = crop.bottom * size.height
+                        val l = photoRect.toScreenX(crop.left)
+                        val t = photoRect.toScreenY(crop.top)
+                        val r = photoRect.toScreenX(crop.right)
+                        val b = photoRect.toScreenY(crop.bottom)
                         val cw = r - l
                         val ch = b - t
-                        val scrim = Color.Black.copy(alpha = 0.56f)
-                        drawRect(scrim, Offset.Zero, Size(size.width, t))
-                        drawRect(scrim, Offset(0f, b), Size(size.width, size.height - b))
-                        drawRect(scrim, Offset(0f, t), Size(l, ch))
-                        drawRect(scrim, Offset(r, t), Size(size.width - r, ch))
+                        val scrim = Color.Black.copy(alpha = 0.58f)
+                        drawRect(scrim, Offset.Zero, Size(size.width, t.coerceAtLeast(0f)))
+                        drawRect(scrim, Offset(0f, b), Size(size.width, (size.height - b).coerceAtLeast(0f)))
+                        drawRect(scrim, Offset(0f, t), Size(l.coerceAtLeast(0f), ch))
+                        drawRect(scrim, Offset(r, t), Size((size.width - r).coerceAtLeast(0f), ch))
                         drawRect(BearColors.PrimaryCyan, Offset(l, t), Size(cw, ch), style = Stroke(2f))
                         for (i in 1..2) {
                             val gx = l + cw * (i / 3f)
@@ -748,73 +862,270 @@ fun EditorScreen(
                             drawLine(Color.White.copy(alpha = 0.35f), Offset(gx, t), Offset(gx, b), 1f)
                             drawLine(Color.White.copy(alpha = 0.35f), Offset(l, gy), Offset(r, gy), 1f)
                         }
+                        // Sudut pegangan aktif ala Lightroom
+                        listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)).forEach { corner ->
+                            drawCircle(BearColors.Background, radius = 8f, center = corner)
+                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = corner, style = Stroke(2.5f))
+                        }
                     }
                 }
             }
 
-            // Nama File + Tombol Info Foto Ringkas (i) di Pojok Kiri Atas
-            state.activePhoto?.let { active ->
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+            // Overlay Interaktif Masking (Tap-Select Objek, Kuas Mask, Radial, & Linear Handles akurat pada area foto)
+            if (state.activeTab == EditorTab.MASKING && !showOriginal) {
+                val activeMaskIdx = state.activeMaskIndex
+                val activeMask = state.activeEdit.masks.getOrNull(activeMaskIdx)
+                if (state.tapSelectActive) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(state.currentBitmap) {
+                                detectTapGestures { offset ->
+                                    val r = curPhotoRect
+                                    viewModel.applyDetectedObject(DetectedObjectType.TAP_SELECT, r.toNormX(offset.x), r.toNormY(offset.y))
+                                }
+                            }
                     ) {
-                        Box(
+                        Text(
+                            text = "Ketuk objek yang ingin di-masking",
+                            color = BearColors.Background,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(100.dp))
-                                .background(BearColors.Background.copy(alpha = 0.80f))
-                                .border(1.dp, BearColors.Border.copy(alpha = 0.7f), RoundedCornerShape(100.dp))
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = active.displayName,
-                                color = BearColors.TextPrimary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(RoundedCornerShape(100.dp))
-                                .background(if (state.showInfoOverlay) BearColors.CyanGlow else BearColors.Background.copy(alpha = 0.80f))
-                                .border(1.dp, if (state.showInfoOverlay) BearColors.PrimaryCyan else BearColors.Border.copy(alpha = 0.7f), RoundedCornerShape(100.dp))
-                                .clickable { viewModel.toggleInfoOverlay() },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Outlined.Info,
-                                "Info Foto",
-                                tint = if (state.showInfoOverlay) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                                modifier = Modifier.size(14.dp)
+                                .align(Alignment.TopCenter)
+                                .padding(top = 14.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BearColors.PrimaryCyan)
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                } else if (activeMask != null && activeMask.type == MaskType.BRUSH) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(activeMaskIdx, activeMask.id, state.maskBrushSize) {
+                                detectDragGestures(
+                                    onDragStart = { start ->
+                                        activeMaskBrushPoints.clear()
+                                        activeMaskBrushPoints.add(start)
+                                    },
+                                    onDrag = { change, _ ->
+                                        change.consume()
+                                        activeMaskBrushPoints.add(change.position)
+                                    },
+                                    onDragEnd = {
+                                        val rect = curPhotoRect
+                                        if (activeMaskBrushPoints.isNotEmpty() && rect.width > 1f && rect.height > 1f) {
+                                            val rNorm = (state.maskBrushSize / rect.width).coerceIn(0.01f, 0.25f)
+                                            val pts = activeMaskBrushPoints.map { pt ->
+                                                MaskPoint(
+                                                    x = rect.toNormX(pt.x),
+                                                    y = rect.toNormY(pt.y),
+                                                    radius = rNorm
+                                                )
+                                            }
+                                            activeMaskBrushPoints.clear()
+                                            viewModel.paintMaskBrushStroke(activeMaskIdx, pts)
+                                        } else {
+                                            activeMaskBrushPoints.clear()
+                                        }
+                                    },
+                                    onDragCancel = { activeMaskBrushPoints.clear() }
+                                )
+                            }
+                    ) {
+                        if (activeMaskBrushPoints.isNotEmpty()) {
+                            val path = Path()
+                            activeMaskBrushPoints.forEachIndexed { idx, pt ->
+                                if (idx == 0) path.moveTo(pt.x, pt.y)
+                                else path.lineTo(pt.x, pt.y)
+                            }
+                            drawPath(
+                                path = path,
+                                color = BearColors.PrimaryCyan.copy(alpha = 0.55f),
+                                style = Stroke(width = state.maskBrushSize, cap = StrokeCap.Round, join = StrokeJoin.Round)
                             )
                         }
                     }
-                    if (state.showInfoOverlay) {
-                        val info = state.activePhotoExifInfo
-                        Column(
-                            modifier = Modifier
-                                .width(210.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(BearColors.Background.copy(alpha = 0.92f))
-                                .border(1.dp, BearColors.Border, RoundedCornerShape(10.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Text(info?.camera ?: "Membaca EXIF...", color = BearColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            if (info != null) {
-                                Text("Shutter: ${info.shutter} · ${info.aperture}", color = BearColors.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                                Text("${info.iso} · ${info.focal}", color = BearColors.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                                Text("Lensa: ${info.lens}", color = BearColors.TextSecondary, fontSize = 10.sp, maxLines = 1)
-                                Text("Dimensi: ${info.resolution}", color = BearColors.PrimaryCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                                Text("Ukuran: ${info.fileSize} · ${info.date}", color = BearColors.TextSecondary, fontSize = 9.5.sp, maxLines = 1)
+                } else if (activeMask != null && (activeMask.type == MaskType.RADIAL || activeMask.type == MaskType.LINEAR)) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(activeMaskIdx, activeMask.id, activeMask.type) {
+                                detectDragGestures(
+                                    onDragStart = { start ->
+                                        val rect = curPhotoRect
+                                        val px = rect.toNormX(start.x)
+                                        val py = rect.toNormY(start.y)
+                                        val cur = state.activeEdit.masks.getOrNull(activeMaskIdx)
+                                        maskDragTarget = when (cur?.type) {
+                                            MaskType.RADIAL -> {
+                                                val dCenter = kotlin.math.hypot((px - cur.centerX).toDouble(), (py - cur.centerY).toDouble()).toFloat()
+                                                if (dCenter < kotlin.math.min(cur.radiusX, cur.radiusY) * 0.45f) 0 else 1
+                                            }
+                                            MaskType.LINEAR -> {
+                                                val dStart = kotlin.math.hypot((px - cur.startX).toDouble(), (py - cur.startY).toDouble()).toFloat()
+                                                val dEnd = kotlin.math.hypot((px - cur.endX).toDouble(), (py - cur.endY).toDouble()).toFloat()
+                                                if (dStart < 0.08f) 0 else if (dEnd < 0.08f) 1 else 2
+                                            }
+                                            else -> -1
+                                        }
+                                    },
+                                    onDrag = { change, drag ->
+                                        change.consume()
+                                        val cur = state.activeEdit.masks.getOrNull(activeMaskIdx) ?: return@detectDragGestures
+                                        val rect = curPhotoRect
+                                        val nx = rect.toNormX(change.position.x)
+                                        val ny = rect.toNormY(change.position.y)
+                                        val dx = drag.x / rect.width.coerceAtLeast(1f)
+                                        val dy = drag.y / rect.height.coerceAtLeast(1f)
+                                        when (cur.type) {
+                                            MaskType.RADIAL -> {
+                                                viewModel.updateMaskLayer(activeMaskIdx) { m ->
+                                                    if (maskDragTarget == 0) {
+                                                        m.copy(centerX = nx, centerY = ny)
+                                                    } else {
+                                                        val rx = kotlin.math.abs(nx - m.centerX).coerceIn(0.05f, 0.85f)
+                                                        val ry = kotlin.math.abs(ny - m.centerY).coerceIn(0.05f, 0.85f)
+                                                        m.copy(radiusX = rx, radiusY = ry)
+                                                    }
+                                                }
+                                            }
+                                            MaskType.LINEAR -> {
+                                                viewModel.updateMaskLayer(activeMaskIdx) { m ->
+                                                    when (maskDragTarget) {
+                                                        0 -> m.copy(startX = nx, startY = ny)
+                                                        1 -> m.copy(endX = nx, endY = ny)
+                                                        else -> m.copy(
+                                                            startX = (m.startX + dx).coerceIn(0f, 1f),
+                                                            startY = (m.startY + dy).coerceIn(0f, 1f),
+                                                            endX = (m.endX + dx).coerceIn(0f, 1f),
+                                                            endY = (m.endY + dy).coerceIn(0f, 1f)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            else -> Unit
+                                        }
+                                    },
+                                    onDragEnd = { maskDragTarget = -1 },
+                                    onDragCancel = { maskDragTarget = -1 }
+                                )
+                            }
+                    ) {
+                        if (activeMask.type == MaskType.RADIAL) {
+                            val cx = photoRect.toScreenX(activeMask.centerX)
+                            val cy = photoRect.toScreenY(activeMask.centerY)
+                            val rx = activeMask.radiusX * photoRect.width
+                            val ry = activeMask.radiusY * photoRect.height
+                            drawOval(
+                                color = BearColors.PrimaryCyan,
+                                topLeft = Offset(cx - rx, cy - ry),
+                                size = Size(rx * 2f, ry * 2f),
+                                style = Stroke(2.2f)
+                            )
+                            val fScale = (1f - (activeMask.feather / 100f)).coerceIn(0.15f, 0.9f)
+                            drawOval(
+                                color = BearColors.PrimaryCyan.copy(alpha = 0.45f),
+                                topLeft = Offset(cx - rx * fScale, cy - ry * fScale),
+                                size = Size(rx * 2f * fScale, ry * 2f * fScale),
+                                style = Stroke(1.4f)
+                            )
+                            drawCircle(BearColors.Background, radius = 10f, center = Offset(cx, cy))
+                            drawCircle(BearColors.PrimaryCyan, radius = 10f, center = Offset(cx, cy), style = Stroke(2.5f))
+                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = Offset((cx + rx).coerceAtMost(size.width - 8f), cy))
+                        } else if (activeMask.type == MaskType.LINEAR) {
+                            val sx = photoRect.toScreenX(activeMask.startX)
+                            val sy = photoRect.toScreenY(activeMask.startY)
+                            val ex = photoRect.toScreenX(activeMask.endX)
+                            val ey = photoRect.toScreenY(activeMask.endY)
+                            drawLine(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(sx, sy), Offset(ex, ey), strokeWidth = 2.2f)
+                            drawCircle(BearColors.Background, radius = 10f, center = Offset(sx, sy))
+                            drawCircle(BearColors.PrimaryCyan, radius = 10f, center = Offset(sx, sy), style = Stroke(2.5f))
+                            drawCircle(BearColors.Background, radius = 10f, center = Offset(ex, ey))
+                            drawCircle(BearColors.PrimaryCyan, radius = 10f, center = Offset(ex, ey), style = Stroke(2.5f))
+                        }
+                    }
+                }
+            }
+
+            // Overlay Interaktif Fokus Blur Lensa (ketuk/geser titik fokus di kanvas akurat pada area foto)
+            if (state.activeTab == EditorTab.LENS_BLUR && state.activeEdit.lensBlur.mode != LensBlurMode.OFF && !showOriginal) {
+                val lb = state.activeEdit.lensBlur
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(lb.mode) {
+                            detectTapGestures { offset ->
+                                val rect = curPhotoRect
+                                val nx = rect.toNormX(offset.x).coerceIn(0.05f, 0.95f)
+                                val ny = rect.toNormY(offset.y).coerceIn(0.05f, 0.95f)
+                                viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusX = nx, focusY = ny)) }
                             }
                         }
+                        .pointerInput(lb.mode) {
+                            detectDragGestures { change, _ ->
+                                change.consume()
+                                val rect = curPhotoRect
+                                val nx = rect.toNormX(change.position.x).coerceIn(0.05f, 0.95f)
+                                val ny = rect.toNormY(change.position.y).coerceIn(0.05f, 0.95f)
+                                viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusX = nx, focusY = ny)) }
+                            }
+                        }
+                ) {
+                    val fx = photoRect.toScreenX(lb.focusX)
+                    val fy = photoRect.toScreenY(lb.focusY)
+                    when (lb.mode) {
+                        LensBlurMode.RADIAL -> {
+                            val rx = lb.focusRadiusX * photoRect.width
+                            val ry = lb.focusRadiusY * photoRect.height
+                            drawOval(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(fx - rx, fy - ry), Size(rx * 2f, ry * 2f), style = Stroke(2f))
+                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = Offset(fx, fy))
+                        }
+                        LensBlurMode.TILT_SHIFT -> {
+                            val rad = Math.toRadians(lb.tiltAngleDeg.toDouble())
+                            val cosA = kotlin.math.cos(rad).toFloat()
+                            val sinA = kotlin.math.sin(rad).toFloat()
+                            val halfBand = lb.focusRadiusY * photoRect.height
+                            val span = maxOf(photoRect.width, photoRect.height)
+                            val dx = cosA * span
+                            val dy = sinA * span
+                            val nx = -sinA * halfBand
+                            val ny = cosA * halfBand
+                            drawLine(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(fx + nx - dx, fy + ny - dy), Offset(fx + nx + dx, fy + ny + dy), strokeWidth = 2f)
+                            drawLine(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(fx - nx - dx, fy - ny - dy), Offset(fx - nx + dx, fy - ny + dy), strokeWidth = 2f)
+                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = Offset(fx, fy))
+                        }
+                        LensBlurMode.AUTO_SUBJECT -> {
+                            drawCircle(BearColors.PrimaryCyan.copy(alpha = 0.7f), radius = 14f, center = Offset(fx, fy), style = Stroke(2f))
+                            drawCircle(BearColors.PrimaryCyan, radius = 4f, center = Offset(fx, fy))
+                        }
+                        LensBlurMode.OFF -> Unit
+                    }
+                }
+            }
+
+            // Kartu Info EXIF Ringkas (hanya tampil saat tombol (i) di bilah atas diketuk)
+            if (state.showInfoOverlay) {
+                val info = state.activePhotoExifInfo
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .width(210.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BearColors.Background.copy(alpha = 0.92f))
+                        .border(1.dp, BearColors.Border, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(info?.camera ?: "Membaca EXIF...", color = BearColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    if (info != null) {
+                        Text("Shutter: ${info.shutter} · ${info.aperture}", color = BearColors.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text("${info.iso} · ${info.focal}", color = BearColors.TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text("Lensa: ${info.lens}", color = BearColors.TextSecondary, fontSize = 10.sp, maxLines = 1)
+                        Text("Dimensi: ${info.resolution}", color = BearColors.PrimaryCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text("Ukuran: ${info.fileSize} · ${info.date}", color = BearColors.TextSecondary, fontSize = 9.5.sp, maxLines = 1)
                     }
                 }
             }
@@ -835,59 +1146,16 @@ fun EditorScreen(
                 )
             }
 
-            // Tombol mengambang cepat Urungkan & Regenerasi setelah penghapusan otomatis selesai
-            if (state.activeTab == EditorTab.HEAL && (state.canUndoErase || state.canRegenerateErase) && !state.isInpainting) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(100.dp))
-                        .background(BearColors.Background.copy(alpha = 0.88f))
-                        .border(1.dp, BearColors.Border, RoundedCornerShape(100.dp))
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (state.canUndoErase) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(100.dp))
-                                .clickable { viewModel.undoLastErase() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Outlined.Undo, "Urungkan", tint = BearColors.TextPrimary, modifier = Modifier.size(14.dp))
-                            Text("Urungkan", color = BearColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                    if (state.canRegenerateErase) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(100.dp))
-                                .background(BearColors.CyanGlow)
-                                .clickable { viewModel.regenerateLastErase() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Outlined.Refresh, "Regenerasi", tint = BearColors.PrimaryCyan, modifier = Modifier.size(14.dp))
-                            Text("Regenerasi", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-            }
-
             // Tombol Bandingkan & Split mengambang ringan di pojok kiri bawah kanvas
             if (state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(10.dp)
-                        .clip(RoundedCornerShape(100.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(BearColors.Background.copy(alpha = 0.80f))
-                        .border(1.dp, BearColors.Border, RoundedCornerShape(100.dp))
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .border(1.dp, BearColors.Border, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -916,32 +1184,6 @@ fun EditorScreen(
                 }
             }
 
-            // Navigasi Prev / Next mengambang agar mudah berpindah foto meski Filmstrip tersembunyi
-            if (state.photos.size > 1 && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP) {
-                IconButton(
-                    onClick = { viewModel.prevPhoto() },
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 6.dp)
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(100.dp))
-                        .background(BearColors.Background.copy(alpha = 0.65f))
-                ) {
-                    Icon(Icons.Outlined.ChevronLeft, "Foto Sebelumnya", tint = BearColors.TextPrimary, modifier = Modifier.size(20.dp))
-                }
-                IconButton(
-                    onClick = { viewModel.nextPhoto() },
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 6.dp)
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(100.dp))
-                        .background(BearColors.Background.copy(alpha = 0.65f))
-                ) {
-                    Icon(Icons.Outlined.ChevronRight, "Foto Berikutnya", tint = BearColors.TextPrimary, modifier = Modifier.size(20.dp))
-                }
-            }
-
             // Indikator Zoom Interaktif di Pojok Kanan Bawah (ketuk untuk siklus Fit 100% -> 200% -> 300%)
             Box(
                 modifier = Modifier
@@ -965,6 +1207,16 @@ fun EditorScreen(
                     color = BearColors.PrimaryCyan,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
+                )
+            }
+
+            if (state.isSegmenting) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = BearColors.PrimaryCyan
                 )
             }
 
@@ -1007,11 +1259,25 @@ fun EditorScreen(
             }
         }
 
-        // Panel Bawah (~32% tinggi layar)
+        // Panel Bawah (~38% tinggi layar ala Lightroom Mobile: Kontrol di atas, Tab Bar di paling bawah)
+        val lrTabOrder = remember {
+            listOf(
+                EditorTab.PRESETS,
+                EditorTab.CROP,
+                EditorTab.LIGHT,
+                EditorTab.COLOR,
+                EditorTab.EFFECTS,
+                EditorTab.DETAIL,
+                EditorTab.MASKING,
+                EditorTab.LENS_BLUR,
+                EditorTab.HEAL,
+                EditorTab.TEXT
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.32f)
+                .weight(0.38f)
                 .background(BearColors.Surface)
                 .border(1.dp, BearColors.Border)
         ) {
@@ -1042,62 +1308,12 @@ fun EditorScreen(
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                EditorTab.entries.forEach { tab ->
-                    val selected = state.activeTab == tab
-                    val icon = when (tab) {
-                        EditorTab.LIGHT -> Icons.Outlined.WbSunny
-                        EditorTab.COLOR -> Icons.Outlined.Palette
-                        EditorTab.EFFECTS -> Icons.Outlined.Tune
-                        EditorTab.DETAIL -> Icons.Outlined.Details
-                        EditorTab.MASKING -> Icons.Outlined.Gradient
-                        EditorTab.LENS_BLUR -> Icons.Outlined.BlurOn
-                        EditorTab.HEAL -> Icons.Outlined.AutoFixHigh
-                        EditorTab.TEXT -> Icons.Outlined.TextFields
-                        EditorTab.CROP -> Icons.Outlined.Crop
-                        EditorTab.PRESETS -> Icons.Outlined.Style
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) BearColors.CyanGlow else Color.Transparent)
-                            .clickable {
-                                if (tab == EditorTab.CROP && state.activeTab != EditorTab.CROP) {
-                                    cropBeforeSnapshot = state.activeEdit.crop
-                                }
-                                viewModel.setTab(tab)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(icon, tab.label, modifier = Modifier.size(16.dp), tint = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary)
-                        Spacer(Modifier.width(4.dp))
-                        Text(tab.label, color = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                        if (viewModel.isTabModified(tab, state.activeEdit)) {
-                            Spacer(Modifier.width(4.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(5.dp)
-                                    .clip(RoundedCornerShape(100.dp))
-                                    .background(BearColors.PrimaryCyan)
-                            )
-                        }
-                    }
-                }
-            }
-
             // Bar Judul Tab + Reset Tab Aktif
             if (state.activeTab != EditorTab.CROP && state.activeTab != EditorTab.HEAL) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 2.dp),
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1105,7 +1321,7 @@ fun EditorScreen(
                         text = state.activeTab.label,
                         color = BearColors.TextSecondary,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.SemiBold
                     )
                     if (viewModel.isTabModified(state.activeTab, state.activeEdit)) {
                         Text(
@@ -1121,9 +1337,10 @@ fun EditorScreen(
 
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .fillMaxWidth()
+                    .weight(1f)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val edit = state.activeEdit
@@ -1168,61 +1385,95 @@ fun EditorScreen(
                         }
                     }
                     EditorTab.COLOR -> {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = state.targetColorPickMode,
-                                onClick = { viewModel.toggleTargetColorPickMode() },
-                                leadingIcon = { Icon(Icons.Outlined.Colorize, null, tint = if (state.targetColorPickMode) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
-                                label = { Text("Pilih Warna", fontSize = 11.sp) }
-                            )
-                            FilterChip(
-                                selected = state.wbPickMode,
-                                onClick = { viewModel.toggleWbPickMode() },
-                                leadingIcon = { Icon(Icons.Outlined.Colorize, null, tint = if (state.wbPickMode) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
-                                label = { Text("Pipet WB", fontSize = 11.sp) }
-                            )
-                        }
-                        PrecisionSlider("Suhu (Temp)", edit.temp, -100f..100f, { v -> viewModel.updateEdit { it.copy(temp = v) } })
-                        PrecisionSlider("Corak (Tint)", edit.tint, -100f..100f, { v -> viewModel.updateEdit { it.copy(tint = v) } })
-                        PrecisionSlider("Getaran", edit.vibrance, -100f..100f, { v -> viewModel.updateEdit { it.copy(vibrance = v) } })
-                        PrecisionSlider("Saturasi", edit.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(saturation = v) } })
-                        // 8-channel HSL Mixer cepat (terintegrasi dengan Pilih Warna)
-                        val hslLabels = listOf("Mer", "Org", "Kun", "Hij", "Aqu", "Bir", "Ung", "Mag")
-                        val hslColors = listOf(Color(0xFFEF4444), Color(0xFFF97316), Color(0xFFEAB308), Color(0xFF22C55E), Color(0xFF06B6D4), Color(0xFF3B82F6), Color(0xFFA855F7), Color(0xFFEC4899))
-                        val selIdx = state.selectedHslIndex.coerceIn(0, 7)
-                        val selCh = edit.colorMixer.asArray()[selIdx]
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            hslLabels.forEachIndexed { idx, lbl ->
-                                Box(
-                                    modifier = Modifier
-                                        .size(26.dp)
-                                        .clip(RoundedCornerShape(100.dp))
-                                        .background(hslColors[idx].copy(alpha = if (selIdx == idx) 0.95f else 0.45f))
-                                        .border(if (selIdx == idx) 2.dp else 0.dp, BearColors.TextPrimary, RoundedCornerShape(100.dp))
-                                        .clickable { viewModel.setSelectedHslIndex(idx) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(lbl.first().toString(), color = Color.Black, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                                }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("Dasar", "Mixer HSL", "Grading", "Kalibrasi").forEachIndexed { idx, lbl ->
+                                FilterChip(
+                                    selected = state.colorSubTab == idx,
+                                    onClick = { viewModel.setColorSubTab(idx) },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
                             }
                         }
-                        PrecisionSlider("HSL ${hslLabels[selIdx]} Hue", selCh.hue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(hue = v))) } })
-                        PrecisionSlider("HSL ${hslLabels[selIdx]} Sat", selCh.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(saturation = v))) } })
-                        PrecisionSlider("HSL ${hslLabels[selIdx]} Lum", selCh.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(luminance = v))) } })
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            ColorWheelView("Bayangan", edit.colorGrading.shadows, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = w)) } })
-                            ColorWheelView("Midtone", edit.colorGrading.midtones, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = w)) } })
-                            ColorWheelView("Sorotan", edit.colorGrading.highlights, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = w)) } })
+                        when (state.colorSubTab) {
+                            0 -> {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = state.wbPickMode,
+                                        onClick = { viewModel.toggleWbPickMode() },
+                                        leadingIcon = { Icon(Icons.Outlined.Colorize, null, tint = if (state.wbPickMode) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
+                                        label = { Text("Pipet WB", fontSize = 11.sp) }
+                                    )
+                                }
+                                PrecisionSlider("Suhu (Temp)", edit.temp, -100f..100f, { v -> viewModel.updateEdit { it.copy(temp = v) } })
+                                PrecisionSlider("Corak (Tint)", edit.tint, -100f..100f, { v -> viewModel.updateEdit { it.copy(tint = v) } })
+                                PrecisionSlider("Getaran (Vibrance)", edit.vibrance, -100f..100f, { v -> viewModel.updateEdit { it.copy(vibrance = v) } })
+                                PrecisionSlider("Saturasi", edit.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(saturation = v) } })
+                            }
+                            1 -> {
+                                val hslLabels = listOf("Mer", "Org", "Kun", "Hij", "Aqu", "Bir", "Ung", "Mag")
+                                val hslColors = listOf(Color(0xFFEF4444), Color(0xFFF97316), Color(0xFFEAB308), Color(0xFF22C55E), Color(0xFF06B6D4), Color(0xFF3B82F6), Color(0xFFA855F7), Color(0xFFEC4899))
+                                val selIdx = state.selectedHslIndex.coerceIn(0, 7)
+                                val selCh = edit.colorMixer.asArray()[selIdx]
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilterChip(
+                                        selected = state.targetColorPickMode,
+                                        onClick = { viewModel.toggleTargetColorPickMode() },
+                                        leadingIcon = { Icon(Icons.Outlined.Colorize, null, tint = if (state.targetColorPickMode) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
+                                        label = { Text("Pilih Warna", fontSize = 11.sp) }
+                                    )
+                                    Text("Kanal ${hslLabels[selIdx]}", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    hslLabels.forEachIndexed { idx, lbl ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(RoundedCornerShape(100.dp))
+                                                .background(hslColors[idx].copy(alpha = if (selIdx == idx) 0.95f else 0.45f))
+                                                .border(if (selIdx == idx) 2.dp else 0.dp, BearColors.TextPrimary, RoundedCornerShape(100.dp))
+                                                .clickable { viewModel.setSelectedHslIndex(idx) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(lbl.first().toString(), color = Color.Black, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                                PrecisionSlider("Hue", selCh.hue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(hue = v))) } })
+                                PrecisionSlider("Saturasi", selCh.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(saturation = v))) } })
+                                PrecisionSlider("Luminans", selCh.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(luminance = v))) } })
+                            }
+                            2 -> {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                    ColorWheelView("Bayangan", edit.colorGrading.shadows, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = w)) } })
+                                    ColorWheelView("Midtone", edit.colorGrading.midtones, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = w)) } })
+                                    ColorWheelView("Sorotan", edit.colorGrading.highlights, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = w)) } })
+                                }
+                                PrecisionSlider("Lum Bayangan", edit.colorGrading.shadows.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = it.colorGrading.shadows.copy(luminance = v))) } })
+                                PrecisionSlider("Lum Midtone", edit.colorGrading.midtones.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = it.colorGrading.midtones.copy(luminance = v))) } })
+                                PrecisionSlider("Lum Sorotan", edit.colorGrading.highlights.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = it.colorGrading.highlights.copy(luminance = v))) } })
+                                PrecisionSlider("Blending", edit.colorGrading.blending, 0f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(blending = v)) } }, defaultValue = 50f)
+                                PrecisionSlider("Balance", edit.colorGrading.balance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } })
+                            }
+                            else -> {
+                                val cal = edit.colorCalibration
+                                PrecisionSlider("Bayangan Tint", cal.shadowTint, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(shadowTint = v)) } })
+                                PrecisionSlider("Merah Hue", cal.redHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redHue = v)) } })
+                                PrecisionSlider("Merah Sat", cal.redSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redSat = v)) } })
+                                PrecisionSlider("Hijau Hue", cal.greenHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenHue = v)) } })
+                                PrecisionSlider("Hijau Sat", cal.greenSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenSat = v)) } })
+                                PrecisionSlider("Biru Hue", cal.blueHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueHue = v)) } })
+                                PrecisionSlider("Biru Sat", cal.blueSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueSat = v)) } })
+                            }
                         }
-                        Text("Kalibrasi Warna (RGB Primaries)", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
-                        val cal = edit.colorCalibration
-                        PrecisionSlider("Bayangan Tint", cal.shadowTint, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(shadowTint = v)) } })
-                        PrecisionSlider("Merah Hue", cal.redHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redHue = v)) } })
-                        PrecisionSlider("Merah Sat", cal.redSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redSat = v)) } })
-                        PrecisionSlider("Hijau Hue", cal.greenHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenHue = v)) } })
-                        PrecisionSlider("Hijau Sat", cal.greenSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenSat = v)) } })
-                        PrecisionSlider("Biru Hue", cal.blueHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueHue = v)) } })
-                        PrecisionSlider("Biru Sat", cal.blueSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueSat = v)) } })
                     }
                     EditorTab.EFFECTS -> {
                         PrecisionSlider("Tekstur", edit.texture, -100f..100f, { v -> viewModel.updateEdit { it.copy(texture = v) } })
@@ -1240,45 +1491,246 @@ fun EditorScreen(
                         PrecisionSlider("Noise Warna", edit.noiseColor, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseColor = v) } })
                     }
                     EditorTab.MASKING -> {
-                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Button(
-                                onClick = { viewModel.openObjectDetection(MaskOperation.ADD) },
-                                colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
-                                modifier = Modifier.height(34.dp)
-                            ) { Text("Deteksi Detail Objek", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                            FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.RADIAL) }, label = { Text("+ Radial", fontSize = 11.sp) })
-                            FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LINEAR) }, label = { Text("+ Linear", fontSize = 11.sp) })
-                            FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LUMA_RANGE) }, label = { Text("Luma Range", fontSize = 11.sp) })
-                            FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.COLOR_RANGE) }, label = { Text("Color Range", fontSize = 11.sp) })
-                            FilterChip(selected = false, onClick = { viewModel.openObjectDetection(MaskOperation.SUBTRACT) }, label = { Text("Kecualikan (-)", fontSize = 11.sp) })
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = { viewModel.openObjectDetection(MaskOperation.ADD) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
+                                    modifier = Modifier.height(32.dp)
+                                ) { Text("+ Tambah Mask", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                                if (edit.masks.isNotEmpty()) {
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { viewModel.openObjectDetection(MaskOperation.SUBTRACT) },
+                                        label = { Text("- Kecualikan", fontSize = 10.5.sp) }
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { viewModel.toggleMaskOverlay() },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    if (state.showMaskOverlay) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                                    "Tampilkan Overlay Mask",
+                                    tint = if (state.showMaskOverlay) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
-                        Text("${edit.masks.size} layer mask aktif · ${state.segmentBackend}", color = BearColors.TextSecondary, fontSize = 11.sp)
+
+                        if (edit.masks.isEmpty()) {
+                            Text("Pilih target masking (${state.segmentBackend}):", color = BearColors.TextSecondary, fontSize = 10.5.sp)
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilterChip(selected = false, onClick = { viewModel.applyDetectedObject(DetectedObjectType.FULL_SUBJECT) }, label = { Text("Subjek", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.applyDetectedObject(DetectedObjectType.SKY) }, label = { Text("Langit", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.applyDetectedObject(DetectedObjectType.BACKGROUND) }, label = { Text("Latar", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.startMaskTapSelect() }, label = { Text("Ketuk Objek", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.BRUSH) }, label = { Text("Kuas", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.RADIAL) }, label = { Text("Radial", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LINEAR) }, label = { Text("Linear", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LUMA_RANGE) }, label = { Text("Luma", fontSize = 11.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.COLOR_RANGE) }, label = { Text("Warna", fontSize = 11.sp) })
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.BRUSH) }, label = { Text("+ Kuas", fontSize = 10.5.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.RADIAL) }, label = { Text("+ Radial", fontSize = 10.5.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LINEAR) }, label = { Text("+ Linear", fontSize = 10.5.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LUMA_RANGE) }, label = { Text("Luma", fontSize = 10.5.sp) })
+                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.COLOR_RANGE) }, label = { Text("Warna", fontSize = 10.5.sp) })
+                            }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                edit.masks.forEachIndexed { idx, layer ->
+                                    val isSel = state.activeMaskIndex == idx
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (isSel) BearColors.CyanGlow else BearColors.SurfaceElevated)
+                                            .border(1.dp, if (isSel) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(8.dp))
+                                            .clickable { viewModel.selectMask(idx) }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (layer.inverted) "${layer.name} (Inv)" else layer.name,
+                                            color = if (isSel) BearColors.PrimaryCyan else BearColors.TextPrimary,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Icon(
+                                            if (layer.visible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                                            "Visibilitas",
+                                            tint = if (layer.visible) BearColors.TextPrimary else BearColors.TextSecondary,
+                                            modifier = Modifier.size(14.dp).clickable { viewModel.toggleMaskVisibility(idx) }
+                                        )
+                                        Icon(
+                                            Icons.Outlined.SwapHoriz,
+                                            "Balik Mask",
+                                            tint = if (layer.inverted) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                                            modifier = Modifier.size(14.dp).clickable { viewModel.toggleMaskInvert(idx) }
+                                        )
+                                        Icon(
+                                            Icons.Outlined.Delete,
+                                            "Hapus Mask",
+                                            tint = BearColors.Danger,
+                                            modifier = Modifier.size(14.dp).clickable { viewModel.removeMask(idx) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            val activeMaskIdx = state.activeMaskIndex
+                            val activeMask = edit.masks.getOrNull(activeMaskIdx)
+                            if (activeMask != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf("Cahaya", "Warna", "Rentang").forEachIndexed { idx, lbl ->
+                                        FilterChip(
+                                            selected = state.maskSubTab == idx,
+                                            onClick = { viewModel.setMaskSubTab(idx) },
+                                            label = { Text(lbl, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
+                                when (state.maskSubTab) {
+                                    0 -> {
+                                        PrecisionSlider("Pencahayaan", activeMask.adjustments.exposure, -4f..4f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(exposure = v)) } }, unit = " EV", decimals = 2)
+                                        PrecisionSlider("Kontras", activeMask.adjustments.contrast, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(contrast = v)) } })
+                                        PrecisionSlider("Sorotan", activeMask.adjustments.highlights, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(highlights = v)) } })
+                                        PrecisionSlider("Bayangan", activeMask.adjustments.shadows, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(shadows = v)) } })
+                                    }
+                                    1 -> {
+                                        PrecisionSlider("Suhu (Temp)", activeMask.adjustments.temp, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(temp = v)) } })
+                                        PrecisionSlider("Corak (Tint)", activeMask.adjustments.tint, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(tint = v)) } })
+                                        PrecisionSlider("Saturasi", activeMask.adjustments.saturation, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(saturation = v)) } })
+                                        PrecisionSlider("Pergeseran Hue", activeMask.adjustments.hue, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(hue = v)) } })
+                                    }
+                                    else -> {
+                                        PrecisionSlider("Feather (Kelembutan)", activeMask.feather, 0f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(feather = v) } }, defaultValue = 50f)
+                                        when (activeMask.type) {
+                                            MaskType.LUMA_RANGE -> {
+                                                PrecisionSlider("Luma Minimum", activeMask.lumaMin * 100f, 0f..95f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(lumaMin = v / 100f) } }, defaultValue = 25f, unit = "%")
+                                                PrecisionSlider("Luma Maksimum", activeMask.lumaMax * 100f, 5f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(lumaMax = v / 100f) } }, defaultValue = 85f, unit = "%")
+                                            }
+                                            MaskType.COLOR_RANGE -> {
+                                                PrecisionSlider("Target Hue", activeMask.colorHue, 0f..360f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorHue = v) } }, defaultValue = 200f, unit = "°")
+                                                PrecisionSlider("Rentang Warna", activeMask.colorRange, 5f..120f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorRange = v) } }, defaultValue = 36f, unit = "°")
+                                            }
+                                            MaskType.BRUSH -> {
+                                                PrecisionSlider("Ukuran Kuas", state.maskBrushSize, 14f..110f, { viewModel.setMaskBrushSize(it) }, defaultValue = 42f, unit = " px")
+                                                PrecisionSlider("Aliran (Flow)", activeMask.flow, 10f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(flow = v) } }, defaultValue = 80f, unit = "%")
+                                            }
+                                            MaskType.RADIAL -> {
+                                                PrecisionSlider("Rotasi Radial", activeMask.rotationDeg, -180f..180f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(rotationDeg = v) } }, unit = "°")
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     EditorTab.LENS_BLUR -> {
                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            LensBlurMode.entries.forEach { mode ->
+                            listOf(
+                                LensBlurMode.OFF to "Mati",
+                                LensBlurMode.AUTO_SUBJECT to "Subjek Auto",
+                                LensBlurMode.RADIAL to "Radial",
+                                LensBlurMode.TILT_SHIFT to "Tilt-Shift"
+                            ).forEach { (mode, lbl) ->
                                 FilterChip(
                                     selected = edit.lensBlur.mode == mode,
-                                    onClick = { viewModel.updateEdit(true) { it.copy(lensBlur = it.lensBlur.copy(mode = mode)) } },
-                                    label = {
-                                        Text(
-                                            when (mode) {
-                                                LensBlurMode.OFF -> "Mati"
-                                                LensBlurMode.RADIAL -> "Radial"
-                                                LensBlurMode.TILT_SHIFT -> "Tilt-Shift"
-                                                LensBlurMode.AUTO_SUBJECT -> "Deteksi Subjek"
-                                            },
-                                            fontSize = 11.sp
-                                        )
-                                    }
+                                    onClick = { viewModel.setLensBlurMode(mode) },
+                                    label = { Text(lbl, fontSize = 11.sp) }
                                 )
+                            }
+                        }
+                        if (edit.lensBlur.mode != LensBlurMode.OFF) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilterChip(
+                                    selected = edit.lensBlur.visualizeDepth,
+                                    onClick = { viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(visualizeDepth = !it.lensBlur.visualizeDepth)) } },
+                                    label = { Text("Peta Fokus", fontSize = 10.5.sp) }
+                                )
+                                if (edit.lensBlur.mode == LensBlurMode.AUTO_SUBJECT) {
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { viewModel.computeLensBlurSubjectMask() },
+                                        label = { Text("Perbarui Subjek", fontSize = 10.5.sp, color = BearColors.PrimaryCyan) }
+                                    )
+                                }
+                                listOf(0 to "Bulat", 1 to "Poligon", 2 to "Swirl").forEach { (shapeIdx, shapeLbl) ->
+                                    FilterChip(
+                                        selected = edit.lensBlur.bokehShape == shapeIdx,
+                                        onClick = { viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehShape = shapeIdx)) } },
+                                        label = { Text(shapeLbl, fontSize = 10.5.sp) }
+                                    )
+                                }
                             }
                         }
                         PrecisionSlider("Kekuatan Blur", edit.lensBlur.amount, 0f..100f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(amount = v)) } })
                         PrecisionSlider("Sorotan Bokeh", edit.lensBlur.bokehBoost, 0f..100f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehBoost = v)) } }, defaultValue = 35f)
+                        PrecisionSlider("Transisi (Feather)", edit.lensBlur.feather, 0f..100f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(feather = v)) } }, defaultValue = 45f)
+                        if (edit.lensBlur.mode == LensBlurMode.RADIAL) {
+                            PrecisionSlider("Area Fokus", edit.lensBlur.focusRadiusX * 100f, 8f..65f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusX = v / 100f, focusRadiusY = v / 100f)) } }, defaultValue = 26f, unit = "%")
+                        } else if (edit.lensBlur.mode == LensBlurMode.TILT_SHIFT) {
+                            PrecisionSlider("Lebar Fokus", edit.lensBlur.focusRadiusY * 100f, 8f..60f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusY = v / 100f)) } }, defaultValue = 26f, unit = "%")
+                            PrecisionSlider("Sudut Tilt", edit.lensBlur.tiltAngleDeg, -90f..90f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(tiltAngleDeg = v)) } }, unit = "°")
+                        }
                     }
                     EditorTab.HEAL -> {
-                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Hapus AI · ${state.inpaintBackend}", color = BearColors.TextSecondary, fontSize = 10.5.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (state.canUndoErase && !state.isInpainting) {
+                                    Text(
+                                        text = "Urungkan",
+                                        color = BearColors.TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable { viewModel.undoLastErase() }.padding(horizontal = 4.dp, vertical = 2.dp)
+                                    )
+                                }
+                                if (state.canRegenerateErase && !state.isInpainting) {
+                                    Text(
+                                        text = "Regenerasi",
+                                        color = BearColors.PrimaryCyan,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clickable { viewModel.regenerateLastErase() }.padding(horizontal = 4.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             HealMode.entries.forEach { mode ->
                                 FilterChip(
                                     selected = state.healMode == mode,
@@ -1286,6 +1738,20 @@ fun EditorScreen(
                                     label = { Text(mode.label, fontSize = 11.sp) }
                                 )
                             }
+                            FilterChip(
+                                selected = state.aiConfig.mode == AiEngineMode.ONLINE,
+                                onClick = {
+                                    val next = if (state.aiConfig.mode == AiEngineMode.ONLINE) AiEngineMode.OFFLINE else AiEngineMode.ONLINE
+                                    viewModel.setAiMode(next)
+                                },
+                                label = {
+                                    Text(
+                                        if (state.aiConfig.mode == AiEngineMode.ONLINE) "Online Cloudflare" else "Offline MI-GAN",
+                                        fontSize = 10.5.sp,
+                                        color = if (state.aiConfig.mode == AiEngineMode.ONLINE) BearColors.PrimaryCyan else BearColors.TextSecondary
+                                    )
+                                }
+                            )
                         }
                         when (state.healMode) {
                             HealMode.BRUSH -> {
@@ -1407,12 +1873,77 @@ fun EditorScreen(
                         }
                     }
                     EditorTab.CROP -> {
+                        // Bilah Aksi Potong tepat di atas ala Lightroom Mobile (Batal | Auto | Terapkan)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Geser bingkai potong atau cubit foto untuk zoom", color = BearColors.TextSecondary, fontSize = 11.sp)
+                            TextButton(
+                                onClick = {
+                                    viewModel.updateEdit { it.copy(crop = cropBeforeSnapshot) }
+                                    viewModel.setTab(EditorTab.LIGHT)
+                                },
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("Batal", color = BearColors.TextSecondary, fontSize = 11.sp)
+                            }
+                            FilterChip(
+                                selected = false,
+                                onClick = { viewModel.autoStraighten() },
+                                label = { Text("Auto Lurus", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
+                            )
+                            Button(
+                                onClick = {
+                                    cropBeforeSnapshot = edit.crop
+                                    viewModel.setTab(EditorTab.LIGHT)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("Terapkan", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AspectRatioOption.entries.forEach { opt ->
+                                FilterChip(
+                                    selected = edit.crop.aspectRatio == opt,
+                                    onClick = { viewModel.setCropAspectRatio(opt) },
+                                    label = { Text(opt.label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = false,
+                                onClick = { viewModel.rotateCrop90(-1) },
+                                leadingIcon = { Icon(Icons.Outlined.RotateLeft, null, tint = BearColors.TextPrimary, modifier = Modifier.size(14.dp)) },
+                                label = { Text("-90°", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = false,
+                                onClick = { viewModel.rotateCrop90(1) },
+                                leadingIcon = { Icon(Icons.Outlined.RotateRight, null, tint = BearColors.TextPrimary, modifier = Modifier.size(14.dp)) },
+                                label = { Text("+90°", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = edit.crop.flipHorizontal,
+                                onClick = { viewModel.toggleFlipHorizontal() },
+                                leadingIcon = { Icon(Icons.Outlined.SwapHoriz, null, tint = if (edit.crop.flipHorizontal) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
+                                label = { Text("Balik H", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = edit.crop.flipVertical,
+                                onClick = { viewModel.toggleFlipVertical() },
+                                leadingIcon = { Icon(Icons.Outlined.SwapVert, null, tint = if (edit.crop.flipVertical) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
+                                label = { Text("Balik V", fontSize = 11.sp) }
+                            )
                             TextButton(onClick = {
                                 viewModel.resetCrop()
                                 zoom = 1f; panX = 0f; panY = 0f
@@ -1420,6 +1951,7 @@ fun EditorScreen(
                                 Text("Reset", color = BearColors.PrimaryCyan, fontSize = 11.sp)
                             }
                         }
+                        PrecisionSlider("Putar (Luruskan)", edit.crop.rotationDeg, -45f..45f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(rotationDeg = v)) } }, unit = "°", decimals = 1)
                         PrecisionSlider(
                             "Zoom Potong",
                             edit.crop.zoom,
@@ -1452,7 +1984,6 @@ fun EditorScreen(
                             },
                             unit = "%"
                         )
-                        PrecisionSlider("Putar", edit.crop.rotationDeg, -45f..45f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(rotationDeg = v)) } }, unit = "°", decimals = 1)
                         PrecisionSlider("Perspektif Vertikal", edit.crop.perspectiveVertical, -100f..100f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(perspectiveVertical = v)) } })
                         PrecisionSlider("Perspektif Horizontal", edit.crop.perspectiveHorizontal, -100f..100f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(perspectiveHorizontal = v)) } })
                         Row(
@@ -1472,43 +2003,6 @@ fun EditorScreen(
                                     }
                                 }
                             )
-                        }
-                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AspectRatioOption.entries.forEach { opt ->
-                                FilterChip(
-                                    selected = edit.crop.aspectRatio == opt,
-                                    onClick = { viewModel.updateEdit(true) { it.copy(crop = it.crop.copy(aspectRatio = opt)) } },
-                                    label = { Text(opt.label, fontSize = 11.sp) }
-                                )
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { viewModel.autoStraighten() },
-                                colors = ButtonDefaults.buttonColors(containerColor = BearColors.CyanGlow),
-                                modifier = Modifier.weight(1f).height(36.dp)
-                            ) {
-                                Text("Luruskan Otomatis", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                            TextButton(
-                                onClick = {
-                                    viewModel.updateEdit { it.copy(crop = cropBeforeSnapshot) }
-                                    viewModel.setTab(EditorTab.LIGHT)
-                                },
-                                modifier = Modifier.height(36.dp)
-                            ) {
-                                Text("Batal", color = BearColors.TextSecondary, fontSize = 11.sp)
-                            }
-                            Button(
-                                onClick = {
-                                    cropBeforeSnapshot = edit.crop
-                                    viewModel.setTab(EditorTab.LIGHT)
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
-                                modifier = Modifier.height(36.dp)
-                            ) {
-                                Text("Terapkan", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
                         }
                     }
                     EditorTab.PRESETS -> {
@@ -1566,6 +2060,72 @@ fun EditorScreen(
                     }
                 }
             }
+
+            // Bilah Tab Utama di Paling Bawah ala Lightroom Mobile
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BearColors.Background)
+                    .border(1.dp, BearColors.Border)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                lrTabOrder.forEach { tab ->
+                    val selected = state.activeTab == tab
+                    val modified = viewModel.isTabModified(tab, state.activeEdit)
+                    val icon = when (tab) {
+                        EditorTab.PRESETS -> Icons.Outlined.Style
+                        EditorTab.CROP -> Icons.Outlined.Crop
+                        EditorTab.LIGHT -> Icons.Outlined.WbSunny
+                        EditorTab.COLOR -> Icons.Outlined.Palette
+                        EditorTab.EFFECTS -> Icons.Outlined.Tune
+                        EditorTab.DETAIL -> Icons.Outlined.Details
+                        EditorTab.MASKING -> Icons.Outlined.Gradient
+                        EditorTab.LENS_BLUR -> Icons.Outlined.BlurOn
+                        EditorTab.HEAL -> Icons.Outlined.AutoFixHigh
+                        EditorTab.TEXT -> Icons.Outlined.TextFields
+                    }
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) BearColors.CyanGlow else Color.Transparent)
+                            .clickable {
+                                if (tab == EditorTab.CROP && state.activeTab != EditorTab.CROP) {
+                                    cropBeforeSnapshot = state.activeEdit.crop
+                                }
+                                viewModel.setTab(tab)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                icon,
+                                tab.label,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary
+                            )
+                            if (modified) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(RoundedCornerShape(100.dp))
+                                        .background(BearColors.PrimaryCyan)
+                                )
+                            }
+                        }
+                        Text(
+                            text = tab.label,
+                            color = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1575,17 +2135,58 @@ fun EditorScreen(
             containerColor = BearColors.SurfaceElevated,
             title = {
                 Text(
-                    if (state.pendingMaskOp == MaskOperation.SUBTRACT) "Kecualikan Objek (-)" else "Deteksi Detail Objek (+)",
+                    if (state.pendingMaskOp == MaskOperation.SUBTRACT) "Kecualikan Objek (-)" else "Deteksi & Smart Finder (+)",
                     color = BearColors.TextPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Smart Object Finder (Gemini 3.5 Flash Lite)",
+                        color = BearColors.PrimaryCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = state.smartMaskQuery,
+                            onValueChange = { viewModel.setSmartMaskQuery(it) },
+                            placeholder = { Text("cth: motor, helm, kabel, tiang", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { viewModel.applySmartMaskQuery(state.smartMaskQuery) },
+                            enabled = state.smartMaskQuery.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Cari", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Text(
+                        "Atau pilih kategori cepat (${state.segmentBackend}):",
+                        color = BearColors.TextSecondary,
+                        fontSize = 11.sp
+                    )
                     DetectedObjectType.entries.forEach { type ->
                         Button(
-                            onClick = { viewModel.applyDetectedObject(type) },
+                            onClick = {
+                                if (type == DetectedObjectType.TAP_SELECT) {
+                                    viewModel.startMaskTapSelect()
+                                } else {
+                                    viewModel.applyDetectedObject(type)
+                                }
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = BearColors.Surface),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -1696,6 +2297,8 @@ fun EditorScreen(
             inpaintBackend = state.inpaintBackend,
             segmentBackend = state.segmentBackend,
             activeLutName = state.activeLutName,
+            aiConfig = state.aiConfig,
+            onAiConfigChange = viewModel::updateAiConfig,
             onColorSpaceChange = { cs -> viewModel.updateExportSettings(state.exportSettings.copy(colorSpace = cs)) },
             onHapticSnapChange = viewModel::setHapticSnap,
             onKeepScreenOnChange = viewModel::setKeepScreenOn,
@@ -1705,6 +2308,18 @@ fun EditorScreen(
             onDismiss = { viewModel.setSettingsOpen(false) }
         )
     }
+}
+
+private data class PhotoDisplayRect(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float
+) {
+    fun toNormX(sx: Float): Float = ((sx - left) / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+    fun toNormY(sy: Float): Float = ((sy - top) / height.coerceAtLeast(1f)).coerceIn(0f, 1f)
+    fun toScreenX(nx: Float): Float = left + nx * width
+    fun toScreenY(ny: Float): Float = top + ny * height
 }
 
 

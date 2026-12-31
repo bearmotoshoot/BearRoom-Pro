@@ -10,6 +10,7 @@ import filePathsXml from '../../app/src/main/res/xml/file_paths.xml?raw';
 import bearRoomAppKt from '../../app/src/main/java/id/web/bearroom/pro/BearRoomApp.kt?raw';
 import mainActivityKt from '../../app/src/main/java/id/web/bearroom/pro/MainActivity.kt?raw';
 import editStateKt from '../../app/src/main/java/id/web/bearroom/pro/data/EditState.kt?raw';
+import aiKeyVaultKt from '../../app/src/main/java/id/web/bearroom/pro/data/AiKeyVault.kt?raw';
 import draftStoreKt from '../../app/src/main/java/id/web/bearroom/pro/data/WorkspaceDraftStore.kt?raw';
 import presetRepoKt from '../../app/src/main/java/id/web/bearroom/pro/data/PresetRepository.kt?raw';
 import shadersKt from '../../app/src/main/java/id/web/bearroom/pro/engine/Shaders.kt?raw';
@@ -18,6 +19,7 @@ import toneCurveMathKt from '../../app/src/main/java/id/web/bearroom/pro/engine/
 import cubeLutParserKt from '../../app/src/main/java/id/web/bearroom/pro/engine/CubeLutParser.kt?raw';
 import xmpPresetParserKt from '../../app/src/main/java/id/web/bearroom/pro/engine/XmpPresetParser.kt?raw';
 import objectSegmenterKt from '../../app/src/main/java/id/web/bearroom/pro/engine/ObjectSegmenter.kt?raw';
+import cloudAiClientKt from '../../app/src/main/java/id/web/bearroom/pro/engine/CloudAiClient.kt?raw';
 import onnxInpainterKt from '../../app/src/main/java/id/web/bearroom/pro/engine/OnnxInpainter.kt?raw';
 import teleaInpainterKt from '../../app/src/main/java/id/web/bearroom/pro/engine/TeleaInpainter.kt?raw';
 import exifHelperKt from '../../app/src/main/java/id/web/bearroom/pro/engine/ExifHelper.kt?raw';
@@ -57,6 +59,7 @@ export const ANDROID_PROJECT_FILES: ProjectSourceFile[] = [
   { path: 'app/src/main/res/values/strings.xml', group: 'Manifest & Res', language: 'xml', content: stringsXml },
   { path: 'app/src/main/res/xml/file_paths.xml', group: 'Manifest & Res', language: 'xml', content: filePathsXml },
   { path: 'app/src/main/java/id/web/bearroom/pro/data/EditState.kt', group: 'Data & Model', language: 'kotlin', content: editStateKt },
+  { path: 'app/src/main/java/id/web/bearroom/pro/data/AiKeyVault.kt', group: 'Data & Model', language: 'kotlin', content: aiKeyVaultKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/data/WorkspaceDraftStore.kt', group: 'Data & Model', language: 'kotlin', content: draftStoreKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/data/PresetRepository.kt', group: 'Data & Model', language: 'kotlin', content: presetRepoKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/Shaders.kt', group: 'Engine GPU & AI', language: 'kotlin', content: shadersKt },
@@ -65,6 +68,7 @@ export const ANDROID_PROJECT_FILES: ProjectSourceFile[] = [
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/CubeLutParser.kt', group: 'Engine GPU & AI', language: 'kotlin', content: cubeLutParserKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/XmpPresetParser.kt', group: 'Engine GPU & AI', language: 'kotlin', content: xmpPresetParserKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/ObjectSegmenter.kt', group: 'Engine GPU & AI', language: 'kotlin', content: objectSegmenterKt },
+  { path: 'app/src/main/java/id/web/bearroom/pro/engine/CloudAiClient.kt', group: 'Engine GPU & AI', language: 'kotlin', content: cloudAiClientKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/OnnxInpainter.kt', group: 'Engine GPU & AI', language: 'kotlin', content: onnxInpainterKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/TeleaInpainter.kt', group: 'Engine GPU & AI', language: 'kotlin', content: teleaInpainterKt },
   { path: 'app/src/main/java/id/web/bearroom/pro/engine/ExifHelper.kt', group: 'Engine GPU & AI', language: 'kotlin', content: exifHelperKt },

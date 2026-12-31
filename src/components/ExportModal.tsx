@@ -73,7 +73,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const outExt = settings.format === 'image/png' ? 'png' : settings.format === 'image/webp' ? 'webp' : 'jpg';
   const previewFileName = useAutoRename
     ? `${(autoRenamePrefix.trim() || 'BearRoom').replace(/[^a-zA-Z0-9._-]/g, '_')}_${todayStamp}_${sampleSeq}.${outExt}`
-    : `${(settings.filenameTemplate || 'BearRoom_{NAMA}')
+    : `${(settings.filenameTemplate || '{NAMA}')
         .replace('{NAMA}', 'DSC04812')
         .replace('{URUT}', sampleSeq)
         .replace('{TANGGAL}', todayStamp)}.${outExt}`;
@@ -342,7 +342,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     type="text"
                     value={settings.filenameTemplate}
                     onChange={(e) => onChange({ ...settings, filenameTemplate: e.target.value })}
-                    placeholder="BearRoom_{NAMA}"
+                    placeholder="{NAMA}"
                     className="w-full px-3 py-1.5 text-[12px] font-mono rounded-lg bg-[#121215] border border-[#27272A] text-[#F4F4F5] focus:outline-none focus:border-[#22D3EE]"
                   />
                 </div>

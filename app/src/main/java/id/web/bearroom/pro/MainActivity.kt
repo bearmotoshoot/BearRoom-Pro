@@ -6,13 +6,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
@@ -29,17 +27,19 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: EditorViewModel by viewModels()
 
-    // Mendukung batas maksimum galeri perangkat (hingga 5.000 foto per sesi)
+    // Pilih banyak foto lewat SAF Document Picker agar izin URI bisa dipersist permanen (aman setelah app ditutup)
     private val pickMultipleMedia = registerForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(
-            maxItems = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                MediaStore.getPickImagesMaxLimit().coerceAtLeast(1000)
-            } else {
-                5000
-            }
-        )
+        ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
             viewModel.importPhotos(uris)
         }
     }
@@ -115,9 +115,7 @@ class MainActivity : ComponentActivity() {
                         WorkspaceScreen(
                             viewModel = viewModel,
                             onImportPhotos = {
-                                pickMultipleMedia.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                pickMultipleMedia.launch(arrayOf("image/*"))
                             },
                             onImportFolder = {
                                 pickFolder.launch(null)

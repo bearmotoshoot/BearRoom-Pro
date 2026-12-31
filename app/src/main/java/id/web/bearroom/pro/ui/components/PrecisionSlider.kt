@@ -1,25 +1,52 @@
 package id.web.bearroom.pro.ui.components
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.web.bearroom.pro.ui.theme.BearColors
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
+/**
+ * Slider presisi ala Lightroom Mobile:
+ * - Geser (drag) mulus mengikuti jari di seluruh track.
+ * - Ketuk (tap) di kiri/kanan thumb mengubah nilai secara bertahap terukur (mis. ±0.30 EV / ±5),
+ *   TIDAK langsung melompat ke koordinat jari.
+ * - Tombol - / + halus di samping angka untuk koreksi cepat bertahap.
+ * - Ketuk ganda (double-tap) untuk reset ke nilai default.
+ */
 @Composable
 fun PrecisionSlider(
     label: String,
@@ -29,21 +56,50 @@ fun PrecisionSlider(
     onValueChangeFinished: (() -> Unit)? = null,
     defaultValue: Float = 0f,
     unit: String = "",
-    decimals: Int = 0
+    decimals: Int = 0,
+    tapStep: Float? = null
 ) {
     val haptic = LocalHapticFeedback.current
-    val formatted = if (decimals > 0) String.format("%.${decimals}f%s", value, unit) else "${value.toInt()}$unit"
+    val currentValue by rememberUpdatedState(value.coerceIn(range.start, range.endInclusive))
+    val onChange by rememberUpdatedState(onValueChange)
+    val onFinish by rememberUpdatedState(onValueChangeFinished)
+
+    val span = (range.endInclusive - range.start).coerceAtLeast(0.01f)
+    val step = remember(range, decimals, tapStep) {
+        tapStep ?: when {
+            span <= 12f && decimals >= 2 -> 0.30f // Pencahayaan (-5..+5 EV) -> +0.30 EV per tap
+            span <= 6f && decimals >= 1 -> 0.2f   // Radius / Zoom kecil
+            span <= 20f -> 1f
+            span <= 160f -> 5f
+            else -> 5f                            // -100..100 -> ±5 per tap
+        }
+    }
+
+    val clamped = currentValue
+    val formatted = if (decimals > 0) String.format("%.${decimals}f%s", clamped, unit) else "${clamped.roundToInt()}$unit"
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    fun applyStepped(delta: Float) {
+        val raw = (currentValue + delta).coerceIn(range.start, range.endInclusive)
+        val rounded = if (decimals == 0) raw.roundToInt().toFloat()
+        else {
+            val factor = Math.pow(10.0, decimals.toDouble()).toFloat()
+            (raw * factor).roundToInt() / factor
+        }
+        if ((currentValue < defaultValue && rounded >= defaultValue) ||
+            (currentValue > defaultValue && rounded <= defaultValue) ||
+            abs(rounded - defaultValue) < 0.0001f
+        ) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        onChange(rounded)
+        onFinish?.invoke()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .pointerInput(defaultValue) {
-                detectTapGestures(onDoubleTap = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onValueChange(defaultValue)
-                    onValueChangeFinished?.invoke()
-                })
-            }
+            .padding(vertical = 1.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -53,32 +109,163 @@ fun PrecisionSlider(
             Text(
                 text = label,
                 color = BearColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = if (value > 0 && defaultValue == 0f) "+$formatted" else formatted,
-                color = if (abs(value - defaultValue) > 0.001f) BearColors.PrimaryCyan else BearColors.TextPrimary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-        Slider(
-            value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = { next ->
-                // Soft haptic detent when passing zero
-                if ((value < defaultValue && next >= defaultValue) || (value > defaultValue && next <= defaultValue)) {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.pointerInput(defaultValue) {
+                    detectTapGestures(onDoubleTap = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onChange(defaultValue)
+                        onFinish?.invoke()
+                    })
                 }
-                onValueChange(next)
-            },
-            valueRange = range,
-            onValueChangeFinished = onValueChangeFinished,
-            colors = SliderDefaults.colors(
-                thumbColor = BearColors.TextPrimary,
-                activeTrackColor = BearColors.PrimaryCyan,
-                inactiveTrackColor = BearColors.Border
             )
-        )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(BearColors.SurfaceElevated)
+                        .border(1.dp, BearColors.Border, RoundedCornerShape(4.dp))
+                        .clickable { applyStepped(-step) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("−", color = BearColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                Text(
+                    text = if (clamped > 0.001f && defaultValue == 0f) "+$formatted" else formatted,
+                    color = if (abs(clamped - defaultValue) > 0.001f) BearColors.PrimaryCyan else BearColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.pointerInput(defaultValue) {
+                        detectTapGestures(onDoubleTap = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onChange(defaultValue)
+                            onFinish?.invoke()
+                        })
+                    }
+                )
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(BearColors.SurfaceElevated)
+                        .border(1.dp, BearColors.Border, RoundedCornerShape(4.dp))
+                        .clickable { applyStepped(step) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+", color = BearColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+                .pointerInput(range, defaultValue, step) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onChange(defaultValue)
+                            onFinish?.invoke()
+                        },
+                        onTap = { tapOffset ->
+                            val padPx = 10.dp.toPx()
+                            val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+                            val thumbNorm = ((currentValue - range.start) / span).coerceIn(0f, 1f)
+                            val thumbX = padPx + thumbNorm * usableW
+                            val deadZone = 14.dp.toPx()
+                            when {
+                                tapOffset.x < thumbX - deadZone -> applyStepped(-step)
+                                tapOffset.x > thumbX + deadZone -> applyStepped(step)
+                            }
+                        }
+                    )
+                }
+                .pointerInput(range, defaultValue) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { _ ->
+                            dragFraction = ((currentValue - range.start) / span).coerceIn(0f, 1f)
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            val padPx = 10.dp.toPx()
+                            val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+                            dragFraction = (dragFraction + dragAmount / usableW).coerceIn(0f, 1f)
+                            var next = range.start + dragFraction * span
+                            // Snap halus saat melintasi titik default
+                            val snapThresh = span * 0.012f
+                            if (abs(next - defaultValue) < snapThresh) {
+                                next = defaultValue
+                            }
+                            if ((currentValue < defaultValue && next >= defaultValue) ||
+                                (currentValue > defaultValue && next <= defaultValue)
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            onChange(next.coerceIn(range.start, range.endInclusive))
+                        },
+                        onDragEnd = { onFinish?.invoke() },
+                        onDragCancel = { onFinish?.invoke() }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+            ) {
+                val pad = 10.dp.toPx()
+                val trackW = (size.width - pad * 2f).coerceAtLeast(1f)
+                val cy = size.height / 2f
+                val trackH = 3.5.dp.toPx()
+
+                // Inactive track
+                drawRoundRect(
+                    color = BearColors.Border,
+                    topLeft = Offset(pad, cy - trackH / 2f),
+                    size = Size(trackW, trackH),
+                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+                )
+
+                val defNorm = ((defaultValue - range.start) / span).coerceIn(0f, 1f)
+                val valNorm = ((clamped - range.start) / span).coerceIn(0f, 1f)
+                val defX = pad + defNorm * trackW
+                val thumbX = pad + valNorm * trackW
+
+                // Active highlight from default/zero to thumb
+                val startX = minOf(defX, thumbX)
+                val endX = maxOf(defX, thumbX)
+                drawRoundRect(
+                    color = BearColors.PrimaryCyan,
+                    topLeft = Offset(startX, cy - trackH / 2f),
+                    size = Size((endX - startX).coerceAtLeast(2f), trackH),
+                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+                )
+
+                // Zero/default tick mark
+                drawCircle(
+                    color = BearColors.TextSecondary.copy(alpha = 0.7f),
+                    radius = 2.5.dp.toPx(),
+                    center = Offset(defX, cy)
+                )
+
+                // Thumb
+                drawCircle(
+                    color = BearColors.PrimaryCyan.copy(alpha = 0.25f),
+                    radius = 10.dp.toPx(),
+                    center = Offset(thumbX, cy)
+                )
+                drawCircle(
+                    color = BearColors.TextPrimary,
+                    radius = 7.dp.toPx(),
+                    center = Offset(thumbX, cy)
+                )
+            }
+        }
     }
 }

@@ -87,20 +87,115 @@ object ToneCurveMath {
     }
 
     fun computeHistogram(bitmap: Bitmap): Triple<FloatArray, FloatArray, FloatArray> {
-        val w = bitmap.width
-        val h = bitmap.height
-        val step = (maxOf(w, h) / 200).coerceAtLeast(1)
+        val samples = extractHistogramSamples(bitmap)
+        return computeLiveHistogram(samples, id.web.bearroom.pro.data.EditState())
+    }
+
+    /** Ekstrak ~5.000 piksel sampel sekali per foto agar pembaruan histogram saat geser slider < 1 md. */
+    fun extractHistogramSamples(bitmap: Bitmap): IntArray {
+        val w = bitmap.width.coerceAtLeast(1)
+        val h = bitmap.height.coerceAtLeast(1)
+        val step = (maxOf(w, h) / 80).coerceAtLeast(1)
+        val cols = (w + step - 1) / step
+        val rows = (h + step - 1) / step
+        val out = IntArray(cols * rows)
+        val row = IntArray(w)
+        var outIdx = 0
+        var y = 0
+        while (y < h && outIdx < out.size) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            var x = 0
+            while (x < w && outIdx < out.size) {
+                out[outIdx++] = row[x]
+                x += step
+            }
+            y += step
+        }
+        return if (outIdx == out.size) out else out.copyOf(outIdx)
+    }
+
+    /** Hitung histogram RGB real-time berdasarkan setelan cahaya, warna, & kurva aktif. */
+    fun computeLiveHistogram(
+        samples: IntArray,
+        edit: id.web.bearroom.pro.data.EditState
+    ): Triple<FloatArray, FloatArray, FloatArray> {
         val rBins = FloatArray(64)
         val gBins = FloatArray(64)
         val bBins = FloatArray(64)
-        for (y in 0 until h step step) {
-            for (x in 0 until w step step) {
-                val c = bitmap.getPixel(x, y)
-                rBins[Color.red(c) shr 2]++
-                gBins[Color.green(c) shr 2]++
-                bBins[Color.blue(c) shr 2]++
-            }
+        if (samples.isEmpty()) return Triple(rBins, gBins, bBins)
+
+        val temp = edit.temp / 100f
+        val tint = edit.tint / 100f
+        val wbR = 1f + temp * 0.24f - tint * 0.05f
+        val wbG = 1f + tint * 0.16f
+        val wbB = 1f - temp * 0.26f - tint * 0.05f
+
+        val expGain = Math.pow(2.0, edit.exposure.toDouble()).toFloat()
+        val conGain = 1f + (edit.contrast / 100f) * 0.68f
+        val shAmt = edit.shadows / 100f
+        val hiAmt = edit.highlights / 100f
+        val blAmt = edit.blacks / 100f
+        val whAmt = edit.whites / 100f
+        val satAmt = edit.saturation / 100f
+        val vibAmt = edit.vibrance / 100f
+
+        val hasCurve = edit.toneCurve != id.web.bearroom.pro.data.ToneCurveState()
+        val parametric = if (edit.toneCurve.mode == id.web.bearroom.pro.data.CurveMode.PARAMETRIC) edit.toneCurve.parametric else null
+        val mLut = if (hasCurve) sampleChannelLut(edit.toneCurve.master, parametric) else null
+        val rLut = if (hasCurve) sampleChannelLut(edit.toneCurve.red) else null
+        val gLut = if (hasCurve) sampleChannelLut(edit.toneCurve.green) else null
+        val bLut = if (hasCurve) sampleChannelLut(edit.toneCurve.blue) else null
+
+        fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+            val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
         }
+
+        for (c in samples) {
+            var r = ((c ushr 16) and 0xFF) / 255f
+            var g = ((c ushr 8) and 0xFF) / 255f
+            var b = (c and 0xFF) / 255f
+
+            r = (r * wbR * expGain).coerceAtLeast(0f)
+            g = (g * wbG * expGain).coerceAtLeast(0f)
+            b = (b * wbB * expGain).coerceAtLeast(0f)
+
+            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            val shW = smoothstep(0.55f, 0f, lum) * 0.42f * (0.2f + lum)
+            val hiW = smoothstep(0.45f, 1f, lum) * 0.42f
+            val blW = smoothstep(0.24f, 0f, lum) * 0.22f
+            val whW = smoothstep(0.76f, 1f, lum) * 0.25f
+            val toneDelta = shAmt * shW + hiAmt * hiW + blAmt * blW + whAmt * whW
+
+            r = ((r + toneDelta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+            g = ((g + toneDelta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+            b = ((b + toneDelta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+
+            if (mLut != null && rLut != null && gLut != null && bLut != null) {
+                val mr = mLut[(r * 255f).toInt().coerceIn(0, 255)]
+                val mg = mLut[(g * 255f).toInt().coerceIn(0, 255)]
+                val mb = mLut[(b * 255f).toInt().coerceIn(0, 255)]
+                r = rLut[(mr * 255f).toInt().coerceIn(0, 255)]
+                g = gLut[(mg * 255f).toInt().coerceIn(0, 255)]
+                b = bLut[(mb * 255f).toInt().coerceIn(0, 255)]
+            }
+
+            if (satAmt != 0f || vibAmt != 0f) {
+                val l2 = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val mx = maxOf(r, g, b)
+                val mn = minOf(r, g, b)
+                val s = (mx - mn) / (mx + 1e-4f)
+                val factor = (1f + satAmt + vibAmt * (1f - s * 0.72f) * 0.65f).coerceAtLeast(0f)
+                r = (l2 + (r - l2) * factor).coerceIn(0f, 1f)
+                g = (l2 + (g - l2) * factor).coerceIn(0f, 1f)
+                b = (l2 + (b - l2) * factor).coerceIn(0f, 1f)
+            }
+
+            rBins[(r * 63f).toInt().coerceIn(0, 63)]++
+            gBins[(g * 63f).toInt().coerceIn(0, 63)]++
+            bBins[(b * 63f).toInt().coerceIn(0, 63)]++
+        }
+
         val maxVal = maxOf(rBins.maxOrNull() ?: 1f, gBins.maxOrNull() ?: 1f, bBins.maxOrNull() ?: 1f, 1f)
         for (i in 0 until 64) {
             rBins[i] /= maxVal

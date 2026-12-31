@@ -22,33 +22,23 @@ jobs:
       - name: Terima Lisensi Android SDK
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Unduh Model AI LaMa (lama_fp32.onnx)
+      - name: Unduh Model AI Ringan (MI-GAN 28MB & YOLOv8n-Seg 13MB)
         run: |
           mkdir -p app/src/main/assets/models
-          curl -fL --retry 3 -o app/src/main/assets/models/lama_fp32.onnx \
-            https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx
-          echo "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6  app/src/main/assets/models/lama_fp32.onnx" | sha256sum -c -
+          curl -fL --retry 3 -o app/src/main/assets/models/migan_pipeline_v2.onnx https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx
+          curl -fL --retry 3 -o app/src/main/assets/models/yolov8n-seg.onnx https://huggingface.co/unileon-robotics/YOLO8-ONNX/resolve/main/yolov8n-seg.onnx
+          ls -lh app/src/main/assets/models
 
-      - name: Setup Gradle & Build APK
+      - name: Setup Gradle & Build Release APK
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Compile APK Debug (Siap Instal)
-        shell: bash
-        run: gradle assembleDebug --stacktrace 2>&1 | tee build.log
+      - name: Compile APK Release (Minified & R8 Shrink)
+        run: gradle assembleRelease --stacktrace
 
-      - name: Tampilkan penyebab gagal
-        if: failure()
-        run: |
-          if [ -f build.log ]; then
-            grep -E "^e: |^ERROR|error:|What went wrong" -A3 build.log | head -60 > errors.txt || true
-            cat errors.txt
-            echo "::error title=Penyebab build gagal::$(head -c 3500 errors.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-          fi
-
-      - name: Upload Hasil APK
+      - name: Upload Hasil APK Release
         uses: actions/upload-artifact@v4
         with:
-          name: BearRoom-Pro-Xiaomi12Lite
-          path: app/build/outputs/apk/debug/*.apk
+          name: BearRoom-Pro-Release
+          path: app/build/outputs/apk/release/*.apk

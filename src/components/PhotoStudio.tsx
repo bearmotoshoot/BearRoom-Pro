@@ -370,7 +370,7 @@ export const PhotoStudio: React.FC = () => {
     quality: 100,
     preserveExif: true,
     colorSpace: 'sRGB',
-    filenameTemplate: 'BearRoom_{NAMA}',
+    filenameTemplate: '{NAMA}',
     useAutoRename: false,
     autoRenamePrefix: 'BearRoom',
     autoRenameStart: 1,
@@ -1613,7 +1613,7 @@ export const PhotoStudio: React.FC = () => {
           const seq = String(startNum + i).padStart(padLen, '0');
           const fileName = useAuto
             ? `${prefix}_${dateStamp}_${seq}`
-            : (exportSettings.filenameTemplate || 'BearRoom_{NAMA}')
+            : (exportSettings.filenameTemplate || '{NAMA}')
                 .trim()
                 .replace('{NAMA}', baseName)
                 .replace('{URUT}', seq)

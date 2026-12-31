@@ -19,8 +19,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Optimal untuk Xiaomi 12 Lite (Snapdragon 778G arm64-v8a) dan emulator x86_64
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Optimal untuk ponsel Android 64-bit modern (Snapdragon/Dimensity/Exynos) agar APK ringan
+            abiFilters += listOf("arm64-v8a")
         }
 
         vectorDrawables {

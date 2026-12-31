@@ -212,6 +212,8 @@ data class LensBlurState(
     val focusRadiusX: Float = 0.26f,
     val focusRadiusY: Float = 0.26f,
     val tiltAngleDeg: Float = 0f,
+    val bokehShape: Int = 0,       // 0=Bulat, 1=Poligon, 2=Swirl Cat's Eye
+    val visualizeDepth: Boolean = false,
     val subjectType: DetectedObjectType = DetectedObjectType.FULL_SUBJECT
 )
 
@@ -228,6 +230,7 @@ enum class AspectRatioOption(val label: String, val ratio: Float?) {
 
 @Serializable
 data class CropState(
+    val quarterTurns: Int = 0,        // 0, 1, 2, 3 (putar 90° searah jarum jam)
     val rotationDeg: Float = 0f,      // -45..45
     val flipHorizontal: Boolean = false,
     val flipVertical: Boolean = false,
@@ -297,7 +300,8 @@ data class EditState(
     val masks: List<MaskLayer> = emptyList(),
     val lensBlur: LensBlurState = LensBlurState(),
     val crop: CropState = CropState(),
-    val textLayers: List<TextLayer> = emptyList()
+    val textLayers: List<TextLayer> = emptyList(),
+    val inpaintVersion: Int = 0
 ) {
     fun hasEdits(): Boolean = this != EditState()
 }
@@ -463,7 +467,7 @@ data class ExportSettings(
     val format: ExportFormat = ExportFormat.JPEG,
     val quality: Int = 100,          // 50..100 (Default Master 100%)
     val colorSpace: ColorSpaceOption = ColorSpaceOption.SRGB,
-    val filenameTemplate: String = "BearRoom_{NAMA}",
+    val filenameTemplate: String = "{NAMA}",
     val useAutoRename: Boolean = false,
     val autoRenamePrefix: String = "BearRoom",
     val autoRenameStart: Int = 1,
@@ -513,6 +517,12 @@ enum class WorkspaceFilter(val label: String) {
     RATED("Berbintang"),
     BLURRY("Buram"),
     CROPPED("Terpotong")
+}
+
+@Serializable
+enum class AiEngineMode(val label: String) {
+    OFFLINE("Offline (MI-GAN & YOLO)"),
+    ONLINE("Online (Gemini & Cloudflare)")
 }
 
 @Serializable

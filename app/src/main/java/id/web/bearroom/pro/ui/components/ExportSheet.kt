@@ -65,7 +65,7 @@ fun ExportSheet(
         val pref = settings.autoRenamePrefix.trim().ifBlank { "BearRoom" }
         "${pref}_${dateStamp}_${previewSeq}.${settings.format.extension}"
     } else {
-        settings.filenameTemplate.ifBlank { "BearRoom_{NAMA}" }
+        settings.filenameTemplate.ifBlank { "{NAMA}" }
             .replace("{NAMA}", "DSC04812")
             .replace("{URUT}", previewSeq)
             .replace("{TANGGAL}", dateStamp) + ".${settings.format.extension}"
@@ -249,7 +249,7 @@ fun ExportSheet(
                     value = settings.filenameTemplate,
                     onValueChange = { onSettingsChange(settings.copy(filenameTemplate = it)) },
                     label = { Text("Template ({NAMA}, {URUT}, {TANGGAL})") },
-                    placeholder = { Text("BearRoom_{NAMA}") },
+                    placeholder = { Text("{NAMA}") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )

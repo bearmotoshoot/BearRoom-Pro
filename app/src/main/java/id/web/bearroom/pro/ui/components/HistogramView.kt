@@ -33,12 +33,12 @@ fun HistogramView(
 ) {
     Box(
         modifier = modifier
-            .width(142.dp)
-            .height(58.dp)
+            .width(124.dp)
+            .height(48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(BearColors.Background.copy(alpha = 0.80f))
+            .background(BearColors.Background.copy(alpha = 0.76f))
             .border(1.dp, BearColors.Border.copy(alpha = 0.8f), RoundedCornerShape(8.dp))
-            .padding(5.dp)
+            .padding(4.dp)
     ) {
         Canvas(modifier = Modifier.matchParentSize()) {
             fun drawArea(bins: FloatArray, color: Color) {

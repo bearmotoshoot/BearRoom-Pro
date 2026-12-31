@@ -56,14 +56,19 @@ fun ToneCurveView(
         else -> toneCurve.master
     }.sortedBy { it.x }
 
+    val currentPoints by androidx.compose.runtime.rememberUpdatedState(points)
+    val currentOnChange by androidx.compose.runtime.rememberUpdatedState(onChange)
+    val currentToneCurve by androidx.compose.runtime.rememberUpdatedState(toneCurve)
+
     fun updatePoints(next: List<CurvePoint>) {
         val sorted = next.sortedBy { it.x }
-        onChange(
+        val tc = currentToneCurve
+        currentOnChange(
             when (activeChannel) {
-                1 -> toneCurve.copy(red = sorted)
-                2 -> toneCurve.copy(green = sorted)
-                3 -> toneCurve.copy(blue = sorted)
-                else -> toneCurve.copy(master = sorted)
+                1 -> tc.copy(red = sorted)
+                2 -> tc.copy(green = sorted)
+                3 -> tc.copy(blue = sorted)
+                else -> tc.copy(master = sorted)
             }
         )
     }
@@ -113,28 +118,30 @@ fun ToneCurveView(
                     .clip(RoundedCornerShape(10.dp))
                     .background(BearColors.Surface)
                     .border(1.dp, BearColors.Border, RoundedCornerShape(10.dp))
-                    .pointerInput(points, activeChannel) {
+                    .pointerInput(activeChannel) {
                         detectTapGestures(
                             onDoubleTap = { offset ->
+                                val pts = currentPoints
                                 val nx = (offset.x / size.width).coerceIn(0f, 1f)
                                 val ny = (1f - offset.y / size.height).coerceIn(0f, 1f)
-                                val hit = points.indexOfFirst { hypot(it.x - nx, it.y - ny) < 0.08f }
-                                if (hit > 0 && hit < points.lastIndex) {
-                                    updatePoints(points.filterIndexed { i, _ -> i != hit })
+                                val hit = pts.indexOfFirst { hypot(it.x - nx, it.y - ny) < 0.08f }
+                                if (hit > 0 && hit < pts.lastIndex) {
+                                    updatePoints(pts.filterIndexed { i, _ -> i != hit })
                                 }
                             }
                         )
                     }
-                    .pointerInput(points, activeChannel) {
+                    .pointerInput(activeChannel) {
                         detectDragGestures(
                             onDragStart = { offset ->
+                                val pts = currentPoints
                                 val nx = (offset.x / size.width).coerceIn(0f, 1f)
                                 val ny = (1f - offset.y / size.height).coerceIn(0f, 1f)
-                                val hit = points.indexOfFirst { hypot(it.x - nx, it.y - ny) < 0.08f }
+                                val hit = pts.indexOfFirst { hypot(it.x - nx, it.y - ny) < 0.09f }
                                 if (hit >= 0) {
                                     draggingIndex = hit
-                                } else if (points.size < 16) {
-                                    val updated = (points + CurvePoint(nx, ny)).sortedBy { it.x }
+                                } else if (pts.size < 16) {
+                                    val updated = (pts + CurvePoint(nx, ny)).sortedBy { it.x }
                                     draggingIndex = updated.indexOfFirst { it.x == nx && it.y == ny }
                                     updatePoints(updated)
                                 }
@@ -143,10 +150,11 @@ fun ToneCurveView(
                             onDragCancel = { draggingIndex = -1 },
                             onDrag = { change, _ ->
                                 change.consume()
-                                if (draggingIndex !in points.indices) return@detectDragGestures
+                                val pts = currentPoints
+                                if (draggingIndex !in pts.indices) return@detectDragGestures
                                 val nx = (change.position.x / size.width).coerceIn(0f, 1f)
                                 val ny = (1f - change.position.y / size.height).coerceIn(0f, 1f)
-                                val mutable = points.toMutableList()
+                                val mutable = pts.toMutableList()
                                 val minX = if (draggingIndex == 0) 0f else mutable[draggingIndex - 1].x + 0.02f
                                 val maxX = if (draggingIndex == mutable.lastIndex) 1f else mutable[draggingIndex + 1].x - 0.02f
                                 mutable[draggingIndex] = CurvePoint(nx.coerceIn(minX, maxX), ny)

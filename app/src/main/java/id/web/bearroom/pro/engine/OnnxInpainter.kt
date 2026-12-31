@@ -1,8 +1,10 @@
 package id.web.bearroom.pro.engine
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -11,50 +13,67 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import id.web.bearroom.pro.data.CloudflareCredentials
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Offline AI Generative Eraser using LaMa ONNX (`assets/models/lama_fp32.onnx`).
- * Input tensors:
- *  - `image`: float32 [1, 3, 512, 512] normalized [0..1]
- *  - `mask`:  float32 [1, 1, 512, 512] binary {0, 1}
- *
- * Uses Smart-Crop + 35% Padding + Feather Blending so areas outside the stroke remain 100% sharp.
- * Falls back transparently to TeleaInpainter if `lama_fp32.onnx` is absent from assets.
+ * Offline AI Generative Eraser:
+ * 1. Utama: MI-GAN v2 (`assets/models/migan_pipeline_v2.onnx`, ~28 MB) — cepat & akurat untuk objek besar seperti motor.
+ * 2. Opsional: LaMa (`assets/models/lama_fp32.onnx`) jika tersedia.
+ * 3. Fallback: TeleaInpainter.
  */
 class OnnxInpainter(private val context: Context) {
 
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
+    private var modelKind: ModelKind = ModelKind.NONE
+
     var activeBackend: String = "Telea Fallback"
         private set
 
+    private enum class ModelKind { NONE, MIGAN, LAMA }
+
     companion object {
-        private const val MODEL_ASSET_PATH = "models/lama_fp32.onnx"
+        private const val MIGAN_ASSET_PATH = "models/migan_pipeline_v2.onnx"
+        private const val LAMA_ASSET_PATH = "models/lama_fp32.onnx"
         private const val MODEL_SIZE = 512
-        private const val PADDING_RATIO = 0.35f
+        private const val PADDING_RATIO = 0.45f
     }
 
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         if (ortSession != null) return@withContext true
-        val modelExists = runCatching {
-            context.assets.open(MODEL_ASSET_PATH).use { true }
-        }.getOrDefault(false)
 
-        if (!modelExists) {
-            activeBackend = "Telea Fallback (lama_fp32.onnx belum ditambahkan)"
-            return@withContext false
+        val miganExists = runCatching { context.assets.open(MIGAN_ASSET_PATH).use { true } }.getOrDefault(false)
+        val lamaExists = if (!miganExists) {
+            runCatching { context.assets.open(LAMA_ASSET_PATH).use { true } }.getOrDefault(false)
+        } else false
+
+        val (assetPath, cacheName, kind) = when {
+            miganExists -> Triple(MIGAN_ASSET_PATH, "migan_pipeline_v2.onnx", ModelKind.MIGAN)
+            lamaExists -> Triple(LAMA_ASSET_PATH, "lama_fp32.onnx", ModelKind.LAMA)
+            else -> {
+                activeBackend = "Telea Fallback (model ONNX tidak ditemukan)"
+                modelKind = ModelKind.NONE
+                return@withContext false
+            }
         }
 
-        val cachedModel = File(context.filesDir, "lama_fp32.onnx")
-        if (!cachedModel.exists()) {
-            context.assets.open(MODEL_ASSET_PATH).use { input ->
-                cachedModel.outputStream().use { output -> input.copyTo(output) }
+        val cachedModel = File(context.filesDir, cacheName)
+        if (!cachedModel.exists() || cachedModel.length() < 1024L * 1024L) {
+            runCatching {
+                context.assets.open(assetPath).use { input ->
+                    cachedModel.outputStream().use { output -> input.copyTo(output) }
+                }
+            }.onFailure {
+                activeBackend = "Telea Fallback"
+                return@withContext false
             }
         }
 
@@ -63,38 +82,50 @@ class OnnxInpainter(private val context: Context) {
             val options = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
-                // Akselerasi NPU/DSP Hardware Qualcomm Snapdragon 778G (NNAPI -> fallback XNNPACK)
-                val nnapiOk = runCatching { addNnapi() }.isSuccess
-                if (nnapiOk) {
-                    activeBackend = "LaMa ONNX (NNAPI NPU)"
-                } else {
-                    runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
-                    activeBackend = "LaMa ONNX (XNNPACK CPU)"
-                }
+                runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
             }
+            val session = env.createSession(cachedModel.absolutePath, options)
             ortEnv = env
-            ortSession = env.createSession(cachedModel.absolutePath, options)
+            ortSession = session
+            modelKind = kind
+            activeBackend = when (kind) {
+                ModelKind.MIGAN -> "MI-GAN AI Offline (XNNPACK)"
+                ModelKind.LAMA -> "LaMa AI Offline (XNNPACK)"
+                ModelKind.NONE -> "Telea Fallback"
+            }
             true
         }.getOrElse {
+            modelKind = ModelKind.NONE
             activeBackend = "Telea Fallback"
             false
         }
     }
 
     /**
-     * Erases the masked region from [source] where [mask] alpha > 32.
-     * Supports [variationSeed] so "Regenerasi" produces fresh context-aware patches.
+     * Menghapus objek di area [mask] (alpha > 32) dari [source].
+     * Jika mode Online aktif & kredensial Cloudflare tersedia, gunakan Cloudflare Workers AI
+     * (`@cf/runwayml/stable-diffusion-v1-5-inpainting`), dan fallback otomatis ke MI-GAN v2 offline.
      */
-    suspend fun eraseObject(source: Bitmap, mask: Bitmap, variationSeed: Int = 0): Bitmap = withContext(Dispatchers.Default) {
-        val bounds = findMaskBounds(mask) ?: return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
+    suspend fun eraseObject(
+        source: Bitmap,
+        mask: Bitmap,
+        variationSeed: Int = 0,
+        useOnline: Boolean = false,
+        cloudflareSlots: List<CloudflareCredentials> = emptyList(),
+        inpaintPrompt: String = ""
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val dilatedMask = dilateMask(mask, radius = 4)
+        val bounds = findMaskBounds(dilatedMask) ?: run {
+            dilatedMask.recycle()
+            return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
+        }
 
-        // Smart-Crop + Padding dinamis berbasis seed di sekitar batas coretan
-        val padRatio = PADDING_RATIO + (variationSeed % 4) * 0.08f
+        val padRatio = PADDING_RATIO + (variationSeed % 4) * 0.10f
         val bw = bounds.width().coerceAtLeast(32)
         val bh = bounds.height().coerceAtLeast(32)
-        val padX = (bw * padRatio).toInt().coerceAtLeast(24)
-        val padY = (bh * padRatio).toInt().coerceAtLeast(24)
-        val cropSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(128)
+        val padX = (bw * padRatio).toInt().coerceAtLeast(32)
+        val padY = (bh * padRatio).toInt().coerceAtLeast(32)
+        val cropSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(160)
         val jitterX = if (variationSeed > 0) ((variationSeed % 3) - 1) * (padX / 5) else 0
         val jitterY = if (variationSeed > 0) (((variationSeed / 2) % 3) - 1) * (padY / 5) else 0
         val cx = bounds.centerX() + jitterX
@@ -108,17 +139,47 @@ class OnnxInpainter(private val context: Context) {
         val actualH = (bottom - top).coerceAtLeast(1)
 
         val srcCrop = Bitmap.createBitmap(source, left, top, actualW, actualH)
-        val maskCrop = Bitmap.createBitmap(mask, left, top, actualW, actualH)
+        val maskCrop = Bitmap.createBitmap(dilatedMask, left, top, actualW, actualH)
 
-        val hasOnnx = initialize() && ortSession != null && ortEnv != null
-        val inpaintedCrop: Bitmap = if (hasOnnx) {
-            runCatching { runLamaInference(srcCrop, maskCrop) }
-                .getOrElse { TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed) }
-        } else {
-            TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+        var cloudPatch: Bitmap? = null
+        if (useOnline && cloudflareSlots.any { it.isValid } && CloudAiClient.isNetworkConnected(context)) {
+            val cloudRes = CloudAiClient.inpaintWithCloudflare(
+                patchBitmap = srcCrop,
+                maskBitmap = maskCrop,
+                prompt = inpaintPrompt,
+                variationSeed = variationSeed,
+                cloudflareSlots = cloudflareSlots
+            )
+            if (cloudRes.value != null) {
+                cloudPatch = cloudRes.value
+                activeBackend = "Cloudflare AI Online (Slot #${cloudRes.usedSlot})"
+            }
         }
 
-        // Feather-blend only the erased area back onto full-res original
+        val inpaintedCrop: Bitmap = cloudPatch ?: run {
+            val hasOnnx = initialize() && ortSession != null && ortEnv != null
+            if (hasOnnx) {
+                activeBackend = when (modelKind) {
+                    ModelKind.MIGAN -> "MI-GAN AI Offline (XNNPACK)"
+                    ModelKind.LAMA -> "LaMa AI Offline (XNNPACK)"
+                    ModelKind.NONE -> "Telea Fallback"
+                }
+                runCatching {
+                    when (modelKind) {
+                        ModelKind.MIGAN -> runMiganInference(srcCrop, maskCrop)
+                        ModelKind.LAMA -> runLamaInference(srcCrop, maskCrop)
+                        ModelKind.NONE -> TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+                    }
+                }.getOrElse {
+                    activeBackend = "Telea Fallback"
+                    TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+                }
+            } else {
+                activeBackend = "Telea Fallback"
+                TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+            }
+        }
+
         val result = source.copy(Bitmap.Config.ARGB_8888, true)
         val featheredMask = featherMask(maskCrop, radius = 6)
         val blendedPatch = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888)
@@ -132,12 +193,91 @@ class OnnxInpainter(private val context: Context) {
         val resultCanvas = Canvas(result)
         resultCanvas.drawBitmap(blendedPatch, left.toFloat(), top.toFloat(), null)
 
+        dilatedMask.recycle()
         srcCrop.recycle()
         maskCrop.recycle()
         inpaintedCrop.recycle()
         featheredMask.recycle()
         blendedPatch.recycle()
         result
+    }
+
+    /**
+     * MI-GAN v2 Pipeline (`migan_pipeline_v2.onnx`):
+     * - `image`: uint8 [1, 3, 512, 512] CHW RGB [0..255]
+     * - `mask`:  uint8 [1, 1, 512, 512] (0 = area dihapus/inpaint, 255 = dipertahankan)
+     */
+    private fun runMiganInference(srcCrop: Bitmap, maskCrop: Bitmap): Bitmap {
+        val env = ortEnv!!
+        val session = ortSession!!
+
+        val img512 = Bitmap.createScaledBitmap(srcCrop, MODEL_SIZE, MODEL_SIZE, true)
+        val msk512 = Bitmap.createScaledBitmap(maskCrop, MODEL_SIZE, MODEL_SIZE, true)
+
+        val pixels = IntArray(MODEL_SIZE * MODEL_SIZE)
+        val mPixels = IntArray(MODEL_SIZE * MODEL_SIZE)
+        img512.getPixels(pixels, 0, MODEL_SIZE, 0, 0, MODEL_SIZE, MODEL_SIZE)
+        msk512.getPixels(mPixels, 0, MODEL_SIZE, 0, 0, MODEL_SIZE, MODEL_SIZE)
+
+        val plane = MODEL_SIZE * MODEL_SIZE
+        val imgBuf = ByteBuffer.allocateDirect(3 * plane).order(ByteOrder.nativeOrder())
+        val maskBuf = ByteBuffer.allocateDirect(plane).order(ByteOrder.nativeOrder())
+
+        for (i in 0 until plane) {
+            val px = pixels[i]
+            imgBuf.put(i, Color.red(px).toByte())
+            imgBuf.put(plane + i, Color.green(px).toByte())
+            imgBuf.put(2 * plane + i, Color.blue(px).toByte())
+
+            val erase = Color.alpha(mPixels[i]) > 32
+            maskBuf.put(i, if (erase) 0.toByte() else 255.toByte())
+        }
+        imgBuf.position(0)
+        maskBuf.position(0)
+
+        val inputNames = session.inputNames.toList()
+        val imgName = inputNames.firstOrNull { it.contains("img", true) || it.contains("image", true) } ?: "image"
+        val mskName = inputNames.firstOrNull { it.contains("mask", true) } ?: "mask"
+
+        val imgTensor = OnnxTensor.createTensor(
+            env, imgBuf, longArrayOf(1, 3, MODEL_SIZE.toLong(), MODEL_SIZE.toLong()), OnnxJavaType.UINT8
+        )
+        val maskTensor = OnnxTensor.createTensor(
+            env, maskBuf, longArrayOf(1, 1, MODEL_SIZE.toLong(), MODEL_SIZE.toLong()), OnnxJavaType.UINT8
+        )
+
+        val outputBitmap = imgTensor.use { imgT ->
+            maskTensor.use { mskT ->
+                session.run(mapOf(imgName to imgT, mskName to mskT)).use { res ->
+                    val outTensor = res[0] as OnnxTensor
+                    val info = outTensor.info as TensorInfo
+                    val outBuf = outTensor.byteBuffer
+                    val outArr = IntArray(plane)
+                    val isChw = info.shape.size >= 4 && info.shape[1] == 3L
+                    if (isChw) {
+                        for (i in 0 until plane) {
+                            val r = outBuf.get(i).toInt() and 0xFF
+                            val g = outBuf.get(plane + i).toInt() and 0xFF
+                            val b = outBuf.get(2 * plane + i).toInt() and 0xFF
+                            outArr[i] = Color.rgb(r, g, b)
+                        }
+                    } else {
+                        for (i in 0 until plane) {
+                            val base = i * 3
+                            val r = outBuf.get(base).toInt() and 0xFF
+                            val g = outBuf.get(base + 1).toInt() and 0xFF
+                            val b = outBuf.get(base + 2).toInt() and 0xFF
+                            outArr[i] = Color.rgb(r, g, b)
+                        }
+                    }
+                    Bitmap.createBitmap(outArr, MODEL_SIZE, MODEL_SIZE, Bitmap.Config.ARGB_8888)
+                }
+            }
+        }
+
+        img512.recycle()
+        msk512.recycle()
+        return outputBitmap
     }
 
     private fun runLamaInference(srcCrop: Bitmap, maskCrop: Bitmap): Bitmap {
@@ -170,8 +310,7 @@ class OnnxInpainter(private val context: Context) {
 
         val outputBitmap = imgTensor.use { imgT ->
             maskTensor.use { mskT ->
-                val outputs = session.run(mapOf("image" to imgT, "mask" to mskT))
-                outputs.use { res ->
+                session.run(mapOf("image" to imgT, "mask" to mskT)).use { res ->
                     @Suppress("UNCHECKED_CAST")
                     val tensorData = res[0].value as Array<Array<Array<FloatArray>>>
                     val outArr = IntArray(plane)
@@ -193,6 +332,19 @@ class OnnxInpainter(private val context: Context) {
         img512.recycle()
         msk512.recycle()
         return outputBitmap
+    }
+
+    private fun dilateMask(mask: Bitmap, radius: Int): Bitmap {
+        val w = mask.width
+        val h = mask.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            isFilterBitmap = true
+            maskFilter = android.graphics.BlurMaskFilter(radius.toFloat(), android.graphics.BlurMaskFilter.Blur.SOLID)
+        }
+        c.drawBitmap(mask, 0f, 0f, p)
+        return out
     }
 
     private fun findMaskBounds(mask: Bitmap): Rect? {

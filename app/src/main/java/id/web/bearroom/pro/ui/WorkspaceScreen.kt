@@ -863,6 +863,8 @@ fun WorkspaceScreen(
             inpaintBackend = state.inpaintBackend,
             segmentBackend = state.segmentBackend,
             activeLutName = state.activeLutName,
+            aiConfig = state.aiConfig,
+            onAiConfigChange = viewModel::updateAiConfig,
             onColorSpaceChange = { cs -> viewModel.updateExportSettings(state.exportSettings.copy(colorSpace = cs)) },
             onHapticSnapChange = viewModel::setHapticSnap,
             onKeepScreenOnChange = viewModel::setKeepScreenOn,

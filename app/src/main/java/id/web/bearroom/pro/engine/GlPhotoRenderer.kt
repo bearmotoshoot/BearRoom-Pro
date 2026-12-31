@@ -20,11 +20,11 @@ import kotlin.math.cos
 import kotlin.math.min
 
 /**
- * OpenGL ES 3.0 Renderer dioptimalkan untuk 120 FPS (Snapdragon 778G / Xiaomi 12 Lite):
- * - Cache semua uniform location 1× di onSurfaceCreated (tanpa lookup tiap frame).
- * - Dirty-flag upload 1D Tone Curve LUT (hanya upload saat kurva berubah).
- * - Fallback otomatis GL_RGBA16F -> GL_RGBA8 jika GPU/emulator tidak mendukung half-float FBO.
- * - Dukungan hardware 3D LUT (.cube) & Split Before/After langsung di shader GPU.
+ * OpenGL ES 3.0 Renderer dioptimalkan untuk 120 FPS:
+ * - Cache semua uniform location 1× di onSurfaceCreated.
+ * - Aspect-safe 90°/180°/270° + fine rotation, flip, & perspective.
+ * - Up to 4 simultaneous local masks (Linear, Radial, Luma Range, Color Range, Object/Brush Atlas).
+ * - 28-tap Fibonacci Disc Bokeh + Subject Depth Mask di Pass 2.
  */
 class GlPhotoRenderer : GLSurfaceView.Renderer {
 
@@ -40,10 +40,17 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     @Volatile var panX: Float = 0f
     @Volatile var panY: Float = 0f
 
-    private var pendingBitmap: Bitmap? = null
-    private var pendingCubeLut: CubeLut? = null
-    private var clearCubeLutPending: Boolean = false
+    @Volatile private var pendingBitmap: Bitmap? = null
+    @Volatile private var pendingCubeLut: CubeLut? = null
+    @Volatile private var clearCubeLutPending: Boolean = false
+    @Volatile private var pendingMaskAtlas: Bitmap? = null
+    @Volatile private var clearMaskAtlasPending: Boolean = false
+    @Volatile private var pendingSubjectMask: Bitmap? = null
+    @Volatile private var clearSubjectMaskPending: Boolean = false
+
     private var hasCubeLut: Boolean = false
+    private var hasMaskAtlas: Boolean = false
+    private var hasSubjectMask: Boolean = false
     private var lastToneCurve: ToneCurveState? = null
 
     private var imageWidth: Int = 1
@@ -54,10 +61,17 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var sourceTexId: Int = 0
     private var curveLutTexId: Int = 0
     private var cubeLutTexId: Int = 0
+    private var maskAtlasTexId: Int = 0
+    private var subjectMaskTexId: Int = 0
     private var fboId: Int = 0
     private var fboTexId: Int = 0
     private var fboWidth: Int = 0
     private var fboHeight: Int = 0
+    private var exportFboId: Int = 0
+    private var exportTexId: Int = 0
+    private var exportWidth: Int = 0
+    private var exportHeight: Int = 0
+    private var ownsPendingBitmap: Boolean = false
 
     private var progGrade: Int = 0
     private var progFinish: Int = 0
@@ -70,6 +84,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var gFlip = -1
     private var gPerspective = -1
     private var gTileUvRect = -1
+    private var gSrcAspect = -1
+    private var gEffSize = -1
     private var gTexelSize = -1
     private var gShowOriginal = -1
     private var gSplitCompare = -1
@@ -77,6 +93,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var gTexture = -1
     private var gCurveLut = -1
     private var gCubeLut = -1
+    private var gMaskTex = -1
+    private var gHasMaskTex = -1
     private var gHasCubeLut = -1
     private var gLutStrength = -1
     private var gLensDistortion = -1
@@ -109,6 +127,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private val gMaskGeom = IntArray(4) { -1 }
     private val gMaskParams = IntArray(4) { -1 }
     private val gMaskTone = IntArray(4) { -1 }
+    private val gMaskTone2 = IntArray(4) { -1 }
     private val gMaskOp = IntArray(4) { -1 }
 
     // Cached uniform locations (Finish pass)
@@ -118,9 +137,13 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var fFlip = -1
     private var fPerspective = -1
     private var fTileUvRect = -1
+    private var fSrcAspect = -1
+    private var fEffSize = -1
     private var fTexelSize = -1
     private var fShowOriginal = -1
     private var fTexture = -1
+    private var fSubjectMaskTex = -1
+    private var fHasSubjectMask = -1
     private var fTextureAmt = -1
     private var fClarity = -1
     private var fDehaze = -1
@@ -145,6 +168,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var fFocusCenter = -1
     private var fFocusRadius = -1
     private var fTiltAngleRad = -1
+    private var fBokehShape = -1
+    private var fVisualizeDepth = -1
 
     private val quadCoords = floatArrayOf(
         -1f, -1f, 0f, 1f,
@@ -156,19 +181,20 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private val lutBytes = ByteArray(256 * 4)
     private val hslBuffer = FloatArray(24)
 
-    fun setBitmap(bitmap: Bitmap) {
-        val maxSide = 1440
+    fun setBitmap(bitmap: Bitmap, maxSide: Int = 1440) {
         val longSide = maxOf(bitmap.width, bitmap.height)
-        pendingBitmap = if (longSide > maxSide) {
+        if (maxSide > 0 && longSide > maxSide) {
             val scale = maxSide.toFloat() / longSide
-            Bitmap.createScaledBitmap(
+            pendingBitmap = Bitmap.createScaledBitmap(
                 bitmap,
                 (bitmap.width * scale).toInt().coerceAtLeast(1),
                 (bitmap.height * scale).toInt().coerceAtLeast(1),
                 true
             )
+            ownsPendingBitmap = true
         } else {
-            bitmap
+            pendingBitmap = bitmap
+            ownsPendingBitmap = false
         }
     }
 
@@ -182,6 +208,26 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         }
     }
 
+    fun setMaskAtlasBitmap(bitmap: Bitmap?) {
+        if (bitmap == null) {
+            pendingMaskAtlas = null
+            clearMaskAtlasPending = true
+        } else {
+            pendingMaskAtlas = bitmap
+            clearMaskAtlasPending = false
+        }
+    }
+
+    fun setSubjectMaskBitmap(bitmap: Bitmap?) {
+        if (bitmap == null) {
+            pendingSubjectMask = null
+            clearSubjectMaskPending = true
+        } else {
+            pendingSubjectMask = bitmap
+            clearSubjectMaskPending = false
+        }
+    }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES30.glClearColor(0.035f, 0.035f, 0.043f, 1f) // #09090B Carbon Black
         progGrade = linkProgram(Shaders.VERTEX_QUAD, Shaders.FRAGMENT_CORE_GRADE)
@@ -191,6 +237,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         sourceTexId = createTexture2D()
         curveLutTexId = createTexture2D()
         cubeLutTexId = createDummyTexture3D()
+        maskAtlasTexId = createDummyTexture2D()
+        subjectMaskTexId = createDummyTexture2D()
         lastToneCurve = null
     }
 
@@ -202,9 +250,14 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
 
     override fun onDrawFrame(gl: GL10?) {
         pendingBitmap?.let { bmp ->
-            uploadSourceBitmap(bmp)
-            ensureRenderFbo(bmp.width, bmp.height)
+            if (!bmp.isRecycled) {
+                uploadSourceBitmap(bmp)
+                if (ownsPendingBitmap) {
+                    bmp.recycle()
+                }
+            }
             pendingBitmap = null
+            ownsPendingBitmap = false
         }
 
         if (clearCubeLutPending) {
@@ -217,18 +270,49 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             pendingCubeLut = null
         }
 
-        if (sourceTexId == 0 || fboId == 0) {
+        if (clearMaskAtlasPending) {
+            hasMaskAtlas = false
+            clearMaskAtlasPending = false
+        }
+        pendingMaskAtlas?.let { mBmp ->
+            if (!mBmp.isRecycled) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskAtlasTexId)
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, mBmp, 0)
+                hasMaskAtlas = true
+            }
+            pendingMaskAtlas = null
+        }
+
+        if (clearSubjectMaskPending) {
+            hasSubjectMask = false
+            clearSubjectMaskPending = false
+        }
+        pendingSubjectMask?.let { sBmp ->
+            if (!sBmp.isRecycled) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sBmp, 0)
+                hasSubjectMask = true
+            }
+            pendingSubjectMask = null
+        }
+
+        if (sourceTexId == 0 || imageWidth <= 1 && imageHeight <= 1) {
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
             return
         }
 
         val state = editState
+        val oddTurns = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
+        val effW = (if (oddTurns) imageHeight else imageWidth).coerceAtLeast(1)
+        val effH = (if (oddTurns) imageWidth else imageHeight).coerceAtLeast(1)
+        ensureRenderFbo(effW, effH)
+
         if (state.toneCurve != lastToneCurve) {
             uploadToneCurveLut(state)
             lastToneCurve = state.toneCurve
         }
 
-        // PASS 1: Grading + 3D LUT + Split Before/After into FBO
+        // PASS 1: Grading + 3D LUT + Masks + Rotation into FBO (effective rotated dimensions)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
         GLES30.glViewport(0, 0, fboWidth, fboHeight)
         GLES30.glUseProgram(progGrade)
@@ -242,6 +326,9 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, cubeLutTexId)
         GLES30.glUniform1i(gCubeLut, 2)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskAtlasTexId)
+        GLES30.glUniform1i(gMaskTex, 3)
         drawQuad()
 
         // PASS 2: Detail, Clarity, Dehaze, Lens Blur, Vignette, Grain & Dithering to Screen
@@ -249,7 +336,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-        val imgAspect = imageWidth.toFloat() / imageHeight.toFloat()
+        val imgAspect = effW.toFloat() / effH.toFloat()
         val viewAspect = viewportWidth.toFloat() / viewportHeight.toFloat()
         val fitX = min(1f, imgAspect / viewAspect)
         val fitY = min(1f, viewAspect / imgAspect)
@@ -259,6 +346,9 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
         GLES30.glUniform1i(fTexture, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
+        GLES30.glUniform1i(fSubjectMaskTex, 1)
         drawQuad()
     }
 
@@ -290,27 +380,25 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, cubeLutTexId)
         GLES30.glUniform1i(gCubeLut, 2)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskAtlasTexId)
+        GLES30.glUniform1i(gMaskTex, 3)
         drawQuad()
 
-        val exportFbo = IntArray(1)
-        val exportTex = IntArray(1)
-        GLES30.glGenFramebuffers(1, exportFbo, 0)
-        GLES30.glGenTextures(1, exportTex, 0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, exportTex[0])
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, tileWidth, tileHeight, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, exportFbo[0])
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, exportTex[0], 0)
+        ensureExportFbo(tileWidth, tileHeight)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, exportFboId)
         GLES30.glViewport(0, 0, tileWidth, tileHeight)
         GLES30.glUseProgram(progFinish)
         bindFinishUniforms(state, 1f, 1f, 0f, 0f)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
         GLES30.glUniform1i(fTexture, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
+        GLES30.glUniform1i(fSubjectMaskTex, 1)
         drawQuad()
 
         GLES30.glReadPixels(0, 0, tileWidth, tileHeight, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, outBuf)
-        GLES30.glDeleteFramebuffers(1, exportFbo, 0)
-        GLES30.glDeleteTextures(1, exportTex, 0)
         splitCompare = prevSplit
 
         val ints = IntArray(tileWidth * tileHeight)
@@ -334,6 +422,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         gFlip = GLES30.glGetUniformLocation(g, "uFlip")
         gPerspective = GLES30.glGetUniformLocation(g, "uPerspective")
         gTileUvRect = GLES30.glGetUniformLocation(g, "uTileUvRect")
+        gSrcAspect = GLES30.glGetUniformLocation(g, "uSrcAspect")
+        gEffSize = GLES30.glGetUniformLocation(g, "uEffSize")
         gTexelSize = GLES30.glGetUniformLocation(g, "uTexelSize")
         gShowOriginal = GLES30.glGetUniformLocation(g, "uShowOriginal")
         gSplitCompare = GLES30.glGetUniformLocation(g, "uSplitCompare")
@@ -341,6 +431,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         gTexture = GLES30.glGetUniformLocation(g, "uTexture")
         gCurveLut = GLES30.glGetUniformLocation(g, "uCurveLut")
         gCubeLut = GLES30.glGetUniformLocation(g, "uCubeLut")
+        gMaskTex = GLES30.glGetUniformLocation(g, "uMaskTex")
+        gHasMaskTex = GLES30.glGetUniformLocation(g, "uHasMaskTex")
         gHasCubeLut = GLES30.glGetUniformLocation(g, "uHasCubeLut")
         gLutStrength = GLES30.glGetUniformLocation(g, "uLutStrength")
         gLensDistortion = GLES30.glGetUniformLocation(g, "uLensDistortion")
@@ -374,6 +466,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             gMaskGeom[i] = GLES30.glGetUniformLocation(g, "uMaskGeom[$i]")
             gMaskParams[i] = GLES30.glGetUniformLocation(g, "uMaskParams[$i]")
             gMaskTone[i] = GLES30.glGetUniformLocation(g, "uMaskTone[$i]")
+            gMaskTone2[i] = GLES30.glGetUniformLocation(g, "uMaskTone2[$i]")
             gMaskOp[i] = GLES30.glGetUniformLocation(g, "uMaskOp[$i]")
         }
 
@@ -384,9 +477,13 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         fFlip = GLES30.glGetUniformLocation(f, "uFlip")
         fPerspective = GLES30.glGetUniformLocation(f, "uPerspective")
         fTileUvRect = GLES30.glGetUniformLocation(f, "uTileUvRect")
+        fSrcAspect = GLES30.glGetUniformLocation(f, "uSrcAspect")
+        fEffSize = GLES30.glGetUniformLocation(f, "uEffSize")
         fTexelSize = GLES30.glGetUniformLocation(f, "uTexelSize")
         fShowOriginal = GLES30.glGetUniformLocation(f, "uShowOriginal")
         fTexture = GLES30.glGetUniformLocation(f, "uTexture")
+        fSubjectMaskTex = GLES30.glGetUniformLocation(f, "uSubjectMaskTex")
+        fHasSubjectMask = GLES30.glGetUniformLocation(f, "uHasSubjectMask")
         fTextureAmt = GLES30.glGetUniformLocation(f, "uTextureAmt")
         fClarity = GLES30.glGetUniformLocation(f, "uClarity")
         fDehaze = GLES30.glGetUniformLocation(f, "uDehaze")
@@ -411,6 +508,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         fFocusCenter = GLES30.glGetUniformLocation(f, "uFocusCenter")
         fFocusRadius = GLES30.glGetUniformLocation(f, "uFocusRadius")
         fTiltAngleRad = GLES30.glGetUniformLocation(f, "uTiltAngleRad")
+        fBokehShape = GLES30.glGetUniformLocation(f, "uBokehShape")
+        fVisualizeDepth = GLES30.glGetUniformLocation(f, "uVisualizeDepth")
     }
 
     private fun bindGradeUniforms(
@@ -419,17 +518,28 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         scaleX: Float, scaleY: Float,
         offX: Float, offY: Float
     ) {
+        val srcAspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
+        val oddTurns = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
+        val totalDeg = state.crop.quarterTurns * 90.0 + state.crop.rotationDeg.toDouble()
+
         GLES30.glUniform2f(gZoomPanScale, scaleX, scaleY)
         GLES30.glUniform2f(gPanOffset, offX, offY)
-        GLES30.glUniform1f(gRotationRad, Math.toRadians(state.crop.rotationDeg.toDouble()).toFloat())
+        GLES30.glUniform1f(gRotationRad, Math.toRadians(totalDeg).toFloat())
         GLES30.glUniform2f(gFlip, if (state.crop.flipHorizontal) -1f else 1f, if (state.crop.flipVertical) -1f else 1f)
         GLES30.glUniform2f(gPerspective, state.crop.perspectiveVertical / 100f, state.crop.perspectiveHorizontal / 100f)
         GLES30.glUniform4f(gTileUvRect, tileRect[0], tileRect[1], tileRect[2], tileRect[3])
-        GLES30.glUniform2f(gTexelSize, 1f / imageWidth, 1f / imageHeight)
+        GLES30.glUniform1f(gSrcAspect, srcAspect)
+        if (oddTurns) {
+            GLES30.glUniform2f(gEffSize, 1f, srcAspect)
+        } else {
+            GLES30.glUniform2f(gEffSize, srcAspect, 1f)
+        }
+        GLES30.glUniform2f(gTexelSize, 1f / imageWidth.coerceAtLeast(1), 1f / imageHeight.coerceAtLeast(1))
         GLES30.glUniform1i(gShowOriginal, if (showOriginal) 1 else 0)
         GLES30.glUniform1i(gSplitCompare, if (splitCompare) 1 else 0)
         GLES30.glUniform1f(gSplitPos, splitPos.coerceIn(0f, 1f))
         GLES30.glUniform1i(gHasCubeLut, if (hasCubeLut) 1 else 0)
+        GLES30.glUniform1i(gHasMaskTex, if (hasMaskAtlas) 1 else 0)
         GLES30.glUniform1f(gLutStrength, lutStrength.coerceIn(0f, 1f))
 
         GLES30.glUniform1f(gLensDistortion, state.lensDistortion / 100f)
@@ -469,18 +579,42 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform2f(gCalGreen, cal.greenHue / 100f, cal.greenSat / 100f)
         GLES30.glUniform2f(gCalBlue, cal.blueHue / 100f, cal.blueSat / 100f)
 
-        val visibleMasks = state.masks.filter { it.visible && it.type != MaskType.BRUSH }.take(4)
+        val visibleMasks = state.masks.filter { it.visible }.take(4)
         GLES30.glUniform1i(gMaskCount, visibleMasks.size)
-        GLES30.glUniform1i(gMaskOverlayIndex, activeMaskOverlayIndex)
+        val activeVisibleIdx = if (activeMaskOverlayIndex >= 0) {
+            val activeId = state.masks.getOrNull(activeMaskOverlayIndex)?.id
+            visibleMasks.indexOfFirst { it.id == activeId }
+        } else -1
+        GLES30.glUniform1i(gMaskOverlayIndex, activeVisibleIdx)
         GLES30.glUniform1i(gShowShadowClip, if (showShadowClip) 1 else 0)
         GLES30.glUniform1i(gShowHighlightClip, if (showHighlightClip) 1 else 0)
+        var nextTexSlot = 0
         visibleMasks.forEachIndexed { i, m ->
-            if (m.type == MaskType.LINEAR) {
-                GLES30.glUniform4f(gMaskGeom[i], m.startX, m.startY, m.endX, m.endY)
-                GLES30.glUniform4f(gMaskParams[i], 1f, m.feather / 100f, if (m.inverted) 1f else 0f, 0f)
-            } else {
-                GLES30.glUniform4f(gMaskGeom[i], m.centerX, m.centerY, m.radiusX, m.radiusY)
-                GLES30.glUniform4f(gMaskParams[i], 2f, m.feather / 100f, if (m.inverted) 1f else 0f, Math.toRadians(m.rotationDeg.toDouble()).toFloat())
+            val invFlag = if (m.inverted) 1f else 0f
+            val featherNorm = (m.feather / 100f).coerceIn(0f, 1f)
+            when (m.type) {
+                MaskType.LINEAR -> {
+                    GLES30.glUniform4f(gMaskGeom[i], m.startX, m.startY, m.endX, m.endY)
+                    GLES30.glUniform4f(gMaskParams[i], 1f, featherNorm, invFlag, 0f)
+                }
+                MaskType.RADIAL -> {
+                    GLES30.glUniform4f(gMaskGeom[i], m.centerX, m.centerY, m.radiusX, m.radiusY)
+                    GLES30.glUniform4f(gMaskParams[i], 2f, featherNorm, invFlag, Math.toRadians(m.rotationDeg.toDouble()).toFloat())
+                }
+                MaskType.LUMA_RANGE -> {
+                    GLES30.glUniform4f(gMaskGeom[i], m.lumaMin.coerceIn(0f, 1f), m.lumaMax.coerceIn(0f, 1f), 0f, 0f)
+                    GLES30.glUniform4f(gMaskParams[i], 3f, featherNorm, invFlag, 0f)
+                }
+                MaskType.COLOR_RANGE -> {
+                    GLES30.glUniform4f(gMaskGeom[i], (m.colorHue / 360f).coerceIn(0f, 1f), (m.colorRange / 360f).coerceIn(0.02f, 0.45f), 0.14f, 0f)
+                    GLES30.glUniform4f(gMaskParams[i], 4f, featherNorm, invFlag, 0f)
+                }
+                MaskType.OBJECT, MaskType.BRUSH -> {
+                    GLES30.glUniform4f(gMaskGeom[i], m.centerX, m.centerY, m.radiusX, m.radiusY)
+                    val slot = nextTexSlot++
+                    val modeCode = if (hasMaskAtlas && slot < 3) (5f + slot) else if (m.type == MaskType.OBJECT) 2f else 0f
+                    GLES30.glUniform4f(gMaskParams[i], modeCode, featherNorm, invFlag, 0f)
+                }
             }
             GLES30.glUniform1f(gMaskOp[i], if (m.operation == MaskOperation.SUBTRACT) -1f else 1f)
             GLES30.glUniform4f(
@@ -489,6 +623,13 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
                 m.adjustments.contrast / 100f,
                 m.adjustments.saturation / 100f,
                 m.adjustments.temp / 100f
+            )
+            GLES30.glUniform4f(
+                gMaskTone2[i],
+                m.adjustments.highlights / 100f,
+                m.adjustments.shadows / 100f,
+                m.adjustments.tint / 100f,
+                m.adjustments.hue / 100f
             )
         }
     }
@@ -500,8 +641,11 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform2f(fFlip, 1f, 1f)
         GLES30.glUniform2f(fPerspective, 0f, 0f)
         GLES30.glUniform4f(fTileUvRect, 0f, 0f, 1f, 1f)
+        GLES30.glUniform1f(fSrcAspect, 1f)
+        GLES30.glUniform2f(fEffSize, 1f, 1f)
         GLES30.glUniform2f(fTexelSize, 1f / fboWidth.coerceAtLeast(1), 1f / fboHeight.coerceAtLeast(1))
         GLES30.glUniform1i(fShowOriginal, if (showOriginal) 1 else 0)
+        GLES30.glUniform1i(fHasSubjectMask, if (hasSubjectMask) 1 else 0)
 
         GLES30.glUniform1f(fTextureAmt, state.texture / 100f)
         GLES30.glUniform1f(fClarity, state.clarity / 100f)
@@ -524,8 +668,9 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
 
         val blurMode = when (state.lensBlur.mode) {
             LensBlurMode.OFF -> 0
-            LensBlurMode.RADIAL, LensBlurMode.AUTO_SUBJECT -> 1
+            LensBlurMode.RADIAL -> 1
             LensBlurMode.TILT_SHIFT -> 2
+            LensBlurMode.AUTO_SUBJECT -> 3
         }
         GLES30.glUniform1i(fBlurMode, blurMode)
         GLES30.glUniform1f(fBlurAmount, state.lensBlur.amount / 100f)
@@ -534,6 +679,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform2f(fFocusCenter, state.lensBlur.focusX, state.lensBlur.focusY)
         GLES30.glUniform2f(fFocusRadius, state.lensBlur.focusRadiusX, state.lensBlur.focusRadiusY)
         GLES30.glUniform1f(fTiltAngleRad, Math.toRadians(state.lensBlur.tiltAngleDeg.toDouble()).toFloat())
+        GLES30.glUniform1i(fBokehShape, state.lensBlur.bokehShape)
+        GLES30.glUniform1i(fVisualizeDepth, if (state.lensBlur.visualizeDepth) 1 else 0)
     }
 
     private fun wheelToRgb(w: ColorWheel): FloatArray {
@@ -587,13 +734,12 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     }
 
     private fun uploadSourceBitmap(bmp: Bitmap) {
-        imageWidth = bmp.width
-        imageHeight = bmp.height
+        imageWidth = bmp.width.coerceAtLeast(1)
+        imageHeight = bmp.height.coerceAtLeast(1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTexId)
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
     }
 
-    /** Alokasi FBO 16-bit Half-Float (GL_RGBA16F) dengan fallback otomatis ke GL_RGBA8. */
     private fun ensureRenderFbo(width: Int, height: Int) {
         if (fboId != 0 && fboWidth == width && fboHeight == height) return
         if (fboId != 0) {
@@ -616,7 +762,6 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
-        // Coba GL_RGBA16F terlebih dahulu
         GLES30.glTexImage2D(
             GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F,
             width, height, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
@@ -627,7 +772,6 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             GLES30.GL_TEXTURE_2D, fboTexId, 0
         )
 
-        // Fallback otomatis ke GL_RGBA8 jika perangkat/emulator tidak mendukung render target half-float
         if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
             GLES30.glTexImage2D(
                 GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
@@ -638,6 +782,39 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
                 GLES30.GL_TEXTURE_2D, fboTexId, 0
             )
         }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun ensureExportFbo(width: Int, height: Int) {
+        if (exportFboId != 0 && exportWidth == width && exportHeight == height) return
+        if (exportFboId != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(exportFboId), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(exportTexId), 0)
+        }
+        exportWidth = width
+        exportHeight = height
+
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        exportFboId = fbos[0]
+        exportTexId = texs[0]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, exportTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            width, height, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, exportFboId)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, exportTexId, 0
+        )
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
@@ -676,6 +853,15 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         return tex[0]
+    }
+
+    private fun createDummyTexture2D(): Int {
+        val tex = createTexture2D()
+        val px = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).apply {
+            put(0); put(0); put(0); put(0); position(0)
+        }
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, px)
+        return tex
     }
 
     private fun createDummyTexture3D(): Int {

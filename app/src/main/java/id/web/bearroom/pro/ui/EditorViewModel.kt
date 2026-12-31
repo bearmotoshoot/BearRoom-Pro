@@ -4,13 +4,22 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import id.web.bearroom.pro.data.AiEngineMode
+import id.web.bearroom.pro.data.AiKeyConfig
+import id.web.bearroom.pro.data.AiKeyVault
+import id.web.bearroom.pro.data.AspectRatioOption
 import id.web.bearroom.pro.data.ColorGradingState
 import id.web.bearroom.pro.data.ColorMixerState
 import id.web.bearroom.pro.data.CropState
@@ -20,8 +29,11 @@ import id.web.bearroom.pro.data.ExportSettings
 import id.web.bearroom.pro.data.ExportTargetMode
 import id.web.bearroom.pro.data.GridFitMode
 import id.web.bearroom.pro.data.HistoryEntry
+import id.web.bearroom.pro.data.LensBlurMode
+import id.web.bearroom.pro.data.MaskAdjustments
 import id.web.bearroom.pro.data.MaskLayer
 import id.web.bearroom.pro.data.MaskOperation
+import id.web.bearroom.pro.data.MaskPoint
 import id.web.bearroom.pro.data.MaskType
 import id.web.bearroom.pro.data.PhotoDraftRecord
 import id.web.bearroom.pro.data.PhotoFlag
@@ -62,6 +74,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -123,6 +137,8 @@ data class EditorUiState(
     val activeIndex: Int = 0,
     val activeTab: EditorTab = EditorTab.LIGHT,
     val lightSubTab: Int = 0, // 0 = Dasar, 1 = Kurva
+    val colorSubTab: Int = 0, // 0 = Dasar, 1 = Mixer HSL, 2 = Grading, 3 = Kalibrasi
+    val maskSubTab: Int = 0,  // 0 = Cahaya, 1 = Warna, 2 = Rentang
     val filmstripExpanded: Boolean = false, // Tersembunyi secara default agar kanvas lega
     val showHistogram: Boolean = true,
     val showShadowClip: Boolean = false,
@@ -139,6 +155,7 @@ data class EditorUiState(
     val isExportPaused: Boolean = false,
     val activeMaskIndex: Int = -1,
     val showMaskOverlay: Boolean = true,
+    val maskBrushSize: Float = 42f,
     val showObjectPicker: Boolean = false,
     val pendingMaskOp: MaskOperation = MaskOperation.ADD,
     val tapSelectActive: Boolean = false,
@@ -184,11 +201,15 @@ data class EditorUiState(
     val gridFitMode: GridFitMode = GridFitMode.CROP,
     val isImporting: Boolean = false,
     val currentBitmap: Bitmap? = null,
+    val maskAtlasBitmap: Bitmap? = null,
+    val subjectMaskBitmap: Bitmap? = null,
     val statusMessage: String? = null,
     val isInpainting: Boolean = false,
     val isSegmenting: Boolean = false,
-    val inpaintBackend: String = "Telea Fallback",
-    val segmentBackend: String = "Segmentasi Cerdas Offline"
+    val inpaintBackend: String = "MI-GAN AI",
+    val segmentBackend: String = "YOLOv8n-Seg AI",
+    val aiConfig: AiKeyConfig = AiKeyConfig(),
+    val smartMaskQuery: String = ""
 ) {
     val activePhoto: PhotoItem? get() = photos.getOrNull(activeIndex)
     val activeEdit: EditState get() = activePhoto?.editState ?: EditState()
@@ -245,11 +266,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val eraseUndoStack = mutableListOf<Bitmap>()
     private var lastPreEraseBitmap: Bitmap? = null
     private var lastEraseMask: Bitmap? = null
+    private val layerMaskBitmaps = LinkedHashMap<String, Bitmap>()
     private var autoSaveJob: Job? = null
     private var loadBitmapJob: Job? = null
     private var cullingJob: Job? = null
 
     private val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private val imageExtensions = setOf(
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "dng", "raw", "bmp", "arw", "cr2", "nef", "raf"
+    )
 
     init {
         CrashRecoveryHandler.onBeforeCrash = { saveDraftSync() }
@@ -276,14 +301,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     croppedEdges = rec.croppedEdges
                 )
             }
+            val loadedAi = withContext(Dispatchers.IO) {
+                AiKeyVault.load(getApplication())
+            }
             val crashNote = CrashRecoveryHandler.consumeLastCrashSummary(getApplication())
             _uiState.update {
+                val merged = (restored + it.photos).distinctBy { p -> p.uri.toString() }
                 it.copy(
-                    photos = if (it.photos.isEmpty()) restored else it.photos,
+                    photos = merged,
                     lastEditedPhotoId = it.lastEditedPhotoId ?: snapshot.lastEditedPhotoId,
                     lastEditedPhotoName = it.lastEditedPhotoName ?: snapshot.lastEditedPhotoName,
-                    inpaintBackend = inpainter.activeBackend,
-                    segmentBackend = segmenter.activeBackend,
+                    aiConfig = loadedAi,
+                    inpaintBackend = if (loadedAi.mode == AiEngineMode.ONLINE && loadedAi.activeCloudflareSlots().isNotEmpty()) "Cloudflare AI Online" else inpainter.activeBackend,
+                    segmentBackend = if (loadedAi.mode == AiEngineMode.ONLINE && loadedAi.activeGeminiKeys().isNotEmpty()) "Gemini 3.5 Flash Lite" else segmenter.activeBackend,
                     statusMessage = if (crashNote != null) "Draft dipulihkan otomatis setelah penutupan mendadak" else it.statusMessage
                 )
             }
@@ -357,8 +387,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun resolveDisplayName(ctx: Application, uri: Uri, fallbackIdx: Int): String {
+        runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+            ?.takeIf { it.isNotBlank() } ?: "IMG_${fallbackIdx + 1}.JPG"
+    }
+
     /** Impor selektif cepat: mendukung 1.500–5.000+ foto tanpa menyalin file asli. */
-    fun importPhotos(uris: List<Uri>) {
+    fun importPhotos(uris: List<Uri>, preResolvedNames: List<String>? = null) {
         if (uris.isEmpty()) return
         val ctx = getApplication<Application>()
         _uiState.update { it.copy(isImporting = true) }
@@ -367,7 +410,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val today = dayFmt.format(Date(baseTime))
             val skipHeavyExif = uris.size > 150
             val newItems = uris.take(5000).mapIndexed { idx, uri ->
-                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "IMG_${idx + 1}.JPG"
+                val name = preResolvedNames?.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                    ?: if (uris.size <= 300) resolveDisplayName(ctx, uri, idx)
+                    else uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "IMG_${idx + 1}.JPG"
                 val exif = if (skipHeavyExif) "" else ExifHelper.readSummary(ctx, uri)
                 PhotoItem(
                     uri = uri,
@@ -386,35 +431,58 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     statusMessage = "${unique.size} foto ditambahkan (Total ${state.photos.size + unique.size})"
                 )
             }
-            scheduleAutoSave()
+            saveDraftSync()
         }
     }
 
-    /** Impor 1 folder penuh sekaligus via Storage Access Framework (ideal untuk 1.500+ foto). */
+    /** Impor 1 folder penuh sekaligus secara rekursif ke seluruh subfolder via Storage Access Framework. */
     fun importFolder(treeUri: Uri) {
         val ctx = getApplication<Application>()
         _uiState.update { it.copy(isImporting = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val collected = mutableListOf<Uri>()
+            val collectedUris = mutableListOf<Uri>()
+            val collectedNames = mutableListOf<String>()
             runCatching {
-                val docId = DocumentsContract.getTreeDocumentId(treeUri)
-                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val queue = ArrayDeque<String>()
+                val visitedDirs = HashSet<String>()
+                queue.addLast(rootDocId)
+                visitedDirs.add(rootDocId)
+
                 val projection = arrayOf(
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
                 )
-                ctx.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                    while (cursor.moveToNext() && collected.size < 5000) {
-                        val childId = cursor.getString(0) ?: continue
-                        val mime = cursor.getString(1) ?: ""
-                        if (mime.startsWith("image/")) {
-                            collected.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, childId))
+
+                while (queue.isNotEmpty() && collectedUris.size < 5000) {
+                    val dirId = queue.removeFirst()
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+                    runCatching {
+                        ctx.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                            while (cursor.moveToNext() && collectedUris.size < 5000) {
+                                val childId = cursor.getString(0) ?: continue
+                                val mime = cursor.getString(1) ?: ""
+                                val dispName = cursor.getString(2) ?: ""
+                                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                    if (!dispName.startsWith(".") && visitedDirs.add(childId)) {
+                                        queue.addLast(childId)
+                                    }
+                                } else {
+                                    val ext = dispName.substringAfterLast('.', "").lowercase()
+                                    val isImg = mime.startsWith("image/", ignoreCase = true) || ext in imageExtensions
+                                    if (isImg) {
+                                        collectedUris.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, childId))
+                                        collectedNames.add(dispName.ifBlank { "IMG_${collectedUris.size}.JPG" })
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if (collected.isNotEmpty()) {
-                importPhotos(collected)
+            if (collectedUris.isNotEmpty()) {
+                importPhotos(collectedUris, collectedNames)
             } else {
                 _uiState.update { it.copy(isImporting = false, statusMessage = "Tidak ada file gambar di folder tersebut") }
             }
@@ -751,15 +819,50 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         lastEraseMask = null
     }
 
+    private fun inpaintCacheFile(photoId: String): File {
+        val dir = File(getApplication<Application>().filesDir, "inpaint_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$photoId.png")
+    }
+
+    private fun maskAtlasCacheFile(photoId: String): File {
+        val dir = File(getApplication<Application>().filesDir, "mask_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "${photoId}_atlas.png")
+    }
+
+    private fun subjectMaskCacheFile(photoId: String): File {
+        val dir = File(getApplication<Application>().filesDir, "mask_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "${photoId}_subj.png")
+    }
+
     private fun loadActiveBitmap() {
         val photo = _uiState.value.activePhoto ?: return
         val targetId = photo.id
         val ctx = getApplication<Application>()
-        // Batalkan pemuatan foto sebelumnya saat user geser Prev/Next cepat agar bebas flicker & race condition
         loadBitmapJob?.cancel()
         loadBitmapJob = viewModelScope.launch(Dispatchers.IO) {
-            val bmp = runCatching {
-                ctx.contentResolver.openInputStream(photo.uri)?.use { stream ->
+            val cachedFile = inpaintCacheFile(targetId)
+            val bmp = if (cachedFile.exists() && photo.editState.inpaintVersion > 0) {
+                runCatching {
+                    BitmapFactory.decodeFile(cachedFile.absolutePath, BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    })
+                }.getOrNull()
+            } else {
+                null
+            } ?: runCatching {
+                val orientation = runCatching {
+                    ctx.contentResolver.openInputStream(photo.uri)?.use { es ->
+                        ExifInterface(es).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    }
+                }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+                val raw = ctx.contentResolver.openInputStream(photo.uri)?.use { stream ->
                     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeStream(stream, null, opts)
                     val maxSide = maxOf(opts.outWidth, opts.outHeight)
@@ -771,16 +874,48 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             inPreferredConfig = Bitmap.Config.ARGB_8888
                         })
                     }
+                } ?: return@runCatching null
+
+                val matrix = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.postScale(-1f, 1f) }
+                    ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.postScale(-1f, 1f) }
+                    else -> return@runCatching raw
                 }
+                val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                if (rotated !== raw) raw.recycle()
+                rotated
             }.getOrNull()
+
+            val loadedAtlas = runCatching {
+                val f = maskAtlasCacheFile(targetId)
+                if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
+            }.getOrNull()
+            val loadedSubj = runCatching {
+                val f = subjectMaskCacheFile(targetId)
+                if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
+            }.getOrNull()
+
             if (!isActive || _uiState.value.activePhoto?.id != targetId) {
                 bmp?.recycle()
+                loadedAtlas?.recycle()
+                loadedSubj?.recycle()
                 return@launch
             }
             withContext(Dispatchers.Main) {
                 val previous = _uiState.value.currentBitmap
-                _uiState.update { it.copy(currentBitmap = bmp) }
-                // Bebaskan bitmap lama jika tidak sedang disimpan di undo stack Hapus AI
+                _uiState.update {
+                    it.copy(
+                        currentBitmap = bmp,
+                        maskAtlasBitmap = loadedAtlas,
+                        subjectMaskBitmap = loadedSubj
+                    )
+                }
                 if (previous != null && previous !== bmp && !previous.isRecycled && eraseUndoStack.none { it === previous }) {
                     previous.recycle()
                 }
@@ -870,6 +1005,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(lightSubTab = subTab) }
     }
 
+    fun setColorSubTab(subTab: Int) {
+        _uiState.update { it.copy(colorSubTab = subTab) }
+    }
+
+    fun setMaskSubTab(subTab: Int) {
+        _uiState.update { it.copy(maskSubTab = subTab) }
+    }
+
+    fun setMaskBrushSize(size: Float) {
+        _uiState.update { it.copy(maskBrushSize = size.coerceIn(14f, 110f)) }
+    }
+
     fun toggleFilmstrip() {
         _uiState.update { it.copy(filmstripExpanded = !it.filmstripExpanded) }
     }
@@ -954,6 +1101,151 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun selectMask(index: Int) {
+        _uiState.update { it.copy(activeMaskIndex = index) }
+    }
+
+    fun toggleMaskVisibility(index: Int) {
+        updateEdit(recordHistory = true, historyLabel = "Visibilitas Mask") { e ->
+            val list = e.masks.toMutableList()
+            val cur = list.getOrNull(index) ?: return@updateEdit e
+            list[index] = cur.copy(visible = !cur.visible)
+            e.copy(masks = list)
+        }
+        rebuildAndPersistMaskAtlas()
+    }
+
+    fun toggleMaskInvert(index: Int) {
+        updateEdit(recordHistory = true, historyLabel = "Balik Mask") { e ->
+            val list = e.masks.toMutableList()
+            val cur = list.getOrNull(index) ?: return@updateEdit e
+            list[index] = cur.copy(inverted = !cur.inverted)
+            e.copy(masks = list)
+        }
+    }
+
+    fun removeMask(index: Int) {
+        val removedId = _uiState.value.activeEdit.masks.getOrNull(index)?.id
+        if (removedId != null) {
+            layerMaskBitmaps.remove(removedId)?.recycle()
+        }
+        updateEdit(recordHistory = true, historyLabel = "Hapus Mask") { e ->
+            val next = e.masks.filterIndexed { i, _ -> i != index }
+            e.copy(masks = next)
+        }
+        _uiState.update { s ->
+            val newSize = s.activeEdit.masks.size
+            s.copy(activeMaskIndex = (index.coerceAtMost(newSize - 1)).coerceAtLeast(-1))
+        }
+        rebuildAndPersistMaskAtlas()
+    }
+
+    fun updateMaskLayer(index: Int, recordHistory: Boolean = false, transform: (MaskLayer) -> MaskLayer) {
+        updateEdit(recordHistory = recordHistory) { e ->
+            val list = e.masks.toMutableList()
+            val cur = list.getOrNull(index) ?: return@updateEdit e
+            list[index] = transform(cur)
+            e.copy(masks = list)
+        }
+    }
+
+    fun paintMaskBrushStroke(maskIndex: Int, strokes: List<MaskPoint>) {
+        val layer = _uiState.value.activeEdit.masks.getOrNull(maskIndex) ?: return
+        val src = _uiState.value.currentBitmap ?: return
+        if (strokes.isEmpty()) return
+
+        val aw = minOf(640, src.width).coerceAtLeast(64)
+        val ah = (aw.toFloat() * src.height / src.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
+        val existing = layerMaskBitmaps[layer.id]
+        val bmp = if (existing != null && !existing.isRecycled && existing.width == aw && existing.height == ah) {
+            existing
+        } else {
+            Bitmap.createBitmap(aw, ah, Bitmap.Config.ARGB_8888).also {
+                existing?.recycle()
+                layerMaskBitmaps[layer.id] = it
+            }
+        }
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            alpha = ((layer.flow / 100f) * 255f).toInt().coerceIn(25, 255)
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = (strokes.first().radius * 2f * aw).coerceAtLeast(6f)
+        }
+        if (strokes.size == 1) {
+            val pt = strokes.first()
+            c.drawCircle(pt.x * aw, pt.y * ah, p.strokeWidth / 2f, Paint(p).apply { style = Paint.Style.FILL })
+        } else {
+            val path = android.graphics.Path()
+            strokes.forEachIndexed { idx, pt ->
+                if (idx == 0) path.moveTo(pt.x * aw, pt.y * ah)
+                else path.lineTo(pt.x * aw, pt.y * ah)
+            }
+            c.drawPath(path, p)
+        }
+        rebuildAndPersistMaskAtlas()
+    }
+
+    private fun rebuildAndPersistMaskAtlas() {
+        val photo = _uiState.value.activePhoto ?: return
+        val visible = _uiState.value.activeEdit.masks.filter { it.visible }.take(4)
+        val slotLayers = visible.filter { it.type == MaskType.OBJECT || it.type == MaskType.BRUSH }
+            .take(3)
+            .map { m -> layerMaskBitmaps[m.id]?.takeIf { !it.isRecycled } }
+
+        val firstValid = slotLayers.firstOrNull { it != null }
+        if (firstValid == null) {
+            _uiState.update { it.copy(maskAtlasBitmap = null) }
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { maskAtlasCacheFile(photo.id).delete() }
+            }
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            val aw = firstValid.width.coerceIn(64, 640)
+            val ah = firstValid.height.coerceIn(64, 640)
+            val plane = aw * ah
+            val rArr = IntArray(plane)
+            val gArr = IntArray(plane)
+            val bArr = IntArray(plane)
+            slotLayers.getOrNull(0)?.let { src ->
+                val s = if (src.width == aw && src.height == ah) src else Bitmap.createScaledBitmap(src, aw, ah, true)
+                s.getPixels(rArr, 0, aw, 0, 0, aw, ah)
+                if (s !== src) s.recycle()
+            }
+            slotLayers.getOrNull(1)?.let { src ->
+                val s = if (src.width == aw && src.height == ah) src else Bitmap.createScaledBitmap(src, aw, ah, true)
+                s.getPixels(gArr, 0, aw, 0, 0, aw, ah)
+                if (s !== src) s.recycle()
+            }
+            slotLayers.getOrNull(2)?.let { src ->
+                val s = if (src.width == aw && src.height == ah) src else Bitmap.createScaledBitmap(src, aw, ah, true)
+                s.getPixels(bArr, 0, aw, 0, 0, aw, ah)
+                if (s !== src) s.recycle()
+            }
+            val packed = IntArray(plane)
+            for (i in 0 until plane) {
+                val r = Color.alpha(rArr[i])
+                val g = Color.alpha(gArr[i])
+                val b = Color.alpha(bArr[i])
+                // Alpha = 255 wajib agar Android ARGB_8888 tidak mem-premultiply channel R/G/B jadi 0!
+                packed[i] = Color.argb(255, r, g, b)
+            }
+            val atlas = Bitmap.createBitmap(packed, aw, ah, Bitmap.Config.ARGB_8888)
+            runCatching {
+                FileOutputStream(maskAtlasCacheFile(photo.id)).use { fos ->
+                    atlas.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(maskAtlasBitmap = atlas) }
+            }
+        }
+    }
+
     fun addMask(type: MaskType, op: MaskOperation = MaskOperation.ADD) {
         val count = _uiState.value.activeEdit.masks.size + 1
         val label = when (type) {
@@ -982,28 +1274,55 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showObjectPicker = false) }
     }
 
+    fun startMaskTapSelect() {
+        _uiState.update {
+            it.copy(
+                showObjectPicker = false,
+                tapSelectActive = true,
+                statusMessage = "Ketuk objek di foto yang ingin di-mask"
+            )
+        }
+    }
+
     fun applyDetectedObject(type: DetectedObjectType, tapX: Float = 0.5f, tapY: Float = 0.5f) {
         val op = _uiState.value.pendingMaskOp
-        _uiState.update { it.copy(showObjectPicker = false, isSegmenting = true) }
+        val cfg = _uiState.value.aiConfig
+        val useOnline = cfg.mode == AiEngineMode.ONLINE
+        _uiState.update { it.copy(showObjectPicker = false, tapSelectActive = false, isSegmenting = true) }
         viewModelScope.launch {
-            _uiState.value.currentBitmap?.let { bmp ->
-                segmenter.segmentObject(bmp, type, tapX, tapY).recycle()
+            val bmp = _uiState.value.currentBitmap
+            val maskBmp = bmp?.let {
+                segmenter.segmentObject(
+                    source = it,
+                    type = type,
+                    tapX = tapX,
+                    tapY = tapY,
+                    useOnline = useOnline,
+                    geminiKeys = cfg.activeGeminiKeys()
+                )
             }
-            val (cx, cy, rx, ry) = when (type) {
-                DetectedObjectType.FULL_SUBJECT -> listOf(0.5f, 0.52f, 0.28f, 0.36f)
-                DetectedObjectType.MOTORCYCLE -> listOf(0.5f, 0.66f, 0.29f, 0.22f)
-                DetectedObjectType.PERSON -> listOf(0.5f, 0.34f, 0.16f, 0.22f)
-                DetectedObjectType.SKY -> listOf(0.5f, 0.22f, 0.56f, 0.28f)
-                DetectedObjectType.BACKGROUND -> listOf(0.5f, 0.5f, 0.26f, 0.30f)
-                DetectedObjectType.TAP_SELECT -> listOf(tapX, tapY, 0.20f, 0.20f)
+            val bounds = maskBmp?.let { computeNormalizedMaskBounds(it) }
+            val cx = bounds?.centerX() ?: 0.5f
+            val cy = bounds?.centerY() ?: 0.5f
+            val rx = bounds?.let { ((it.width()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
+            val ry = bounds?.let { ((it.height()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
+
+            val layerId = UUID.randomUUID().toString()
+            if (maskBmp != null && bmp != null) {
+                val aw = minOf(640, bmp.width).coerceAtLeast(64)
+                val ah = (aw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
+                val scaled = Bitmap.createScaledBitmap(maskBmp, aw, ah, true)
+                maskBmp.recycle()
+                layerMaskBitmaps[layerId] = scaled
             }
+
             val layer = MaskLayer(
-                id = UUID.randomUUID().toString(),
+                id = layerId,
                 name = "${op.symbol} ${type.label}",
                 type = MaskType.OBJECT,
                 operation = op,
                 objectType = type,
-                inverted = type == DetectedObjectType.BACKGROUND,
+                inverted = false,
                 centerX = cx,
                 centerY = cy,
                 radiusX = rx,
@@ -1013,10 +1332,159 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     isSegmenting = false,
+                    segmentBackend = segmenter.activeBackend,
                     activeMaskIndex = it.activeEdit.masks.lastIndex,
-                    statusMessage = "${if (op == MaskOperation.SUBTRACT) "Dikecualikan" else "Ditambahkan"}: ${type.label}"
+                    statusMessage = "${if (op == MaskOperation.SUBTRACT) "Dikecualikan" else "Masking dibuat"}: ${type.label} (${segmenter.activeBackend})"
                 )
             }
+            rebuildAndPersistMaskAtlas()
+        }
+    }
+
+    fun setSmartMaskQuery(query: String) {
+        _uiState.update { it.copy(smartMaskQuery = query) }
+    }
+
+    fun applySmartMaskQuery(rawQuery: String) {
+        val query = rawQuery.trim()
+        if (query.isEmpty()) return
+        val cfg = _uiState.value.aiConfig
+        val keys = cfg.activeGeminiKeys()
+        if (keys.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    showObjectPicker = false,
+                    settingsOpen = true,
+                    statusMessage = "Masukkan minimal 1 API Key Gemini 3.5 Flash Lite di Pengaturan"
+                )
+            }
+            return
+        }
+        val op = _uiState.value.pendingMaskOp
+        val bmp = _uiState.value.currentBitmap ?: return
+        _uiState.update { it.copy(showObjectPicker = false, tapSelectActive = false, isSegmenting = true) }
+        viewModelScope.launch {
+            val maskBmp = segmenter.segmentSmartQuery(bmp, query, keys)
+            if (maskBmp == null) {
+                _uiState.update {
+                    it.copy(
+                        isSegmenting = false,
+                        statusMessage = "Objek '$query' tidak ditemukan atau jaringan tidak tersedia"
+                    )
+                }
+                return@launch
+            }
+            val bounds = computeNormalizedMaskBounds(maskBmp)
+            val cx = bounds?.centerX() ?: 0.5f
+            val cy = bounds?.centerY() ?: 0.5f
+            val rx = bounds?.let { ((it.width()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
+            val ry = bounds?.let { ((it.height()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
+
+            val layerId = UUID.randomUUID().toString()
+            val aw = minOf(640, bmp.width).coerceAtLeast(64)
+            val ah = (aw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
+            val scaled = Bitmap.createScaledBitmap(maskBmp, aw, ah, true)
+            maskBmp.recycle()
+            layerMaskBitmaps[layerId] = scaled
+
+            val layer = MaskLayer(
+                id = layerId,
+                name = "${op.symbol} ${query.take(16)}",
+                type = MaskType.OBJECT,
+                operation = op,
+                objectType = DetectedObjectType.TAP_SELECT,
+                inverted = false,
+                centerX = cx,
+                centerY = cy,
+                radiusX = rx,
+                radiusY = ry
+            )
+            updateEdit(recordHistory = true) { it.copy(masks = it.masks + layer) }
+            _uiState.update {
+                it.copy(
+                    isSegmenting = false,
+                    smartMaskQuery = "",
+                    segmentBackend = segmenter.activeBackend,
+                    activeMaskIndex = it.activeEdit.masks.lastIndex,
+                    statusMessage = "Smart Finder: '$query' berhasil di-mask"
+                )
+            }
+            rebuildAndPersistMaskAtlas()
+        }
+    }
+
+    fun setLensBlurMode(mode: LensBlurMode) {
+        val currentAmount = _uiState.value.activeEdit.lensBlur.amount
+        val nextAmount = if (mode != LensBlurMode.OFF && currentAmount < 5f) 55f else currentAmount
+        updateEdit(recordHistory = true, historyLabel = "Blur Lensa") {
+            it.copy(lensBlur = it.lensBlur.copy(mode = mode, amount = nextAmount))
+        }
+        if (mode == LensBlurMode.AUTO_SUBJECT) {
+            computeLensBlurSubjectMask()
+        }
+    }
+
+    fun computeLensBlurSubjectMask() {
+        val bmp = _uiState.value.currentBitmap ?: return
+        val photo = _uiState.value.activePhoto ?: return
+        val subjType = _uiState.value.activeEdit.lensBlur.subjectType
+        val cfg = _uiState.value.aiConfig
+        val useOnline = cfg.mode == AiEngineMode.ONLINE
+        _uiState.update { it.copy(isSegmenting = true) }
+        viewModelScope.launch(Dispatchers.Default) {
+            val seg = segmenter.segmentObject(
+                source = bmp,
+                type = subjType,
+                useOnline = useOnline,
+                geminiKeys = cfg.activeGeminiKeys()
+            )
+            val sw = minOf(640, bmp.width).coerceAtLeast(64)
+            val sh = (sw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
+            val scaled = Bitmap.createScaledBitmap(seg, sw, sh, true)
+            seg.recycle()
+
+            val px = IntArray(sw * sh)
+            scaled.getPixels(px, 0, sw, 0, 0, sw, sh)
+            scaled.recycle()
+            for (i in px.indices) {
+                val a = Color.alpha(px[i])
+                px[i] = Color.argb(255, a, a, a)
+            }
+            val subjBmp = Bitmap.createBitmap(px, sw, sh, Bitmap.Config.ARGB_8888)
+            runCatching {
+                FileOutputStream(subjectMaskCacheFile(photo.id)).use { fos ->
+                    subjBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        isSegmenting = false,
+                        segmentBackend = segmenter.activeBackend,
+                        subjectMaskBitmap = subjBmp,
+                        statusMessage = "Fokus subjek otomatis aktif (${segmenter.activeBackend})"
+                    )
+                }
+            }
+        }
+    }
+
+    fun rotateCrop90(deltaTurns: Int) {
+        updateEdit(recordHistory = true, historyLabel = "Putar 90°") { cur ->
+            val next = ((cur.crop.quarterTurns + deltaTurns) % 4 + 4) % 4
+            cur.copy(crop = cur.crop.copy(quarterTurns = next))
+        }
+    }
+
+    fun toggleFlipHorizontal() {
+        updateEdit(recordHistory = true, historyLabel = "Balik Horizontal") { cur ->
+            cur.copy(crop = cur.crop.copy(flipHorizontal = !cur.crop.flipHorizontal))
+        }
+    }
+
+    fun toggleFlipVertical() {
+        updateEdit(recordHistory = true, historyLabel = "Balik Vertikal") { cur ->
+            cur.copy(crop = cur.crop.copy(flipVertical = !cur.crop.flipVertical))
         }
     }
 
@@ -1030,6 +1498,43 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetCrop() {
         updateEdit(recordHistory = true) { it.copy(crop = CropState()) }
+    }
+
+    fun setCropAspectRatio(opt: AspectRatioOption) {
+        val bmp = _uiState.value.currentBitmap
+        updateEdit(recordHistory = true, historyLabel = "Rasio ${opt.label}") { cur ->
+            val targetRatio = opt.ratio
+            if (opt == AspectRatioOption.ORIGINAL) {
+                cur.copy(crop = cur.crop.copy(aspectRatio = opt, left = 0f, top = 0f, right = 1f, bottom = 1f))
+            } else if (targetRatio == null || bmp == null) {
+                cur.copy(crop = cur.crop.copy(aspectRatio = opt))
+            } else {
+                val oddTurns = ((cur.crop.quarterTurns % 2) + 2) % 2 == 1
+                val effW = (if (oddTurns) bmp.height else bmp.width).coerceAtLeast(1).toFloat()
+                val effH = (if (oddTurns) bmp.width else bmp.height).coerceAtLeast(1).toFloat()
+                val imgAspect = effW / effH
+                val normW: Float
+                val normH: Float
+                if (targetRatio > imgAspect) {
+                    normW = 1f
+                    normH = (imgAspect / targetRatio).coerceIn(0.15f, 1f)
+                } else {
+                    normH = 1f
+                    normW = (targetRatio / imgAspect).coerceIn(0.15f, 1f)
+                }
+                val l = ((1f - normW) * 0.5f).coerceIn(0f, 0.85f)
+                val t = ((1f - normH) * 0.5f).coerceIn(0f, 0.85f)
+                cur.copy(
+                    crop = cur.crop.copy(
+                        aspectRatio = opt,
+                        left = l,
+                        top = t,
+                        right = (l + normW).coerceIn(l + 0.1f, 1f),
+                        bottom = (t + normH).coerceIn(t + 0.1f, 1f)
+                    )
+                )
+            }
+        }
     }
 
     /** Koreksi Otomatis 1-Ketuk berbasis statistik luminans & RGB */
@@ -1101,6 +1606,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 EditorTab.TEXT -> e.copy(textLayers = emptyList())
                 EditorTab.PRESETS -> EditState(crop = e.crop)
             }
+        }
+        if (tab == EditorTab.MASKING) {
+            layerMaskBitmaps.clear()
+            _uiState.update { it.copy(activeMaskIndex = -1, maskAtlasBitmap = null) }
+        }
+        if (tab == EditorTab.LENS_BLUR) {
+            _uiState.update { it.copy(subjectMaskBitmap = null) }
         }
         if (tab == EditorTab.PRESETS) {
             _uiState.update { it.copy(selectedPresetId = null, activeLutName = null, presetIntensity = 100f) }
@@ -1212,6 +1724,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         _uiState.update { it.copy(currentBitmap = mutable, canUndoErase = eraseUndoStack.isNotEmpty()) }
+        persistCloneBitmapDebounced(mutable)
+    }
+
+    private var cloneSaveJob: Job? = null
+    private fun persistCloneBitmapDebounced(bmp: Bitmap) {
+        val photo = _uiState.value.activePhoto ?: return
+        cloneSaveJob?.cancel()
+        cloneSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            persistInpaintedBitmap(photo.id, bmp)
+        }
+    }
+
+    private fun persistInpaintedBitmap(photoId: String, bmp: Bitmap) {
+        runCatching {
+            FileOutputStream(inpaintCacheFile(photoId)).use { fos ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+        }
+        viewModelScope.launch(Dispatchers.Main) {
+            updateEdit { it.copy(inpaintVersion = it.inpaintVersion + 1) }
+        }
     }
 
     fun pushCloneUndoSnapshot() {
@@ -1282,6 +1816,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setKeepScreenOn(enabled: Boolean) {
         _uiState.update { it.copy(keepScreenOn = enabled) }
+    }
+
+    fun updateAiConfig(config: AiKeyConfig) {
+        _uiState.update {
+            it.copy(
+                aiConfig = config,
+                inpaintBackend = if (config.mode == AiEngineMode.ONLINE && config.activeCloudflareSlots().isNotEmpty()) "Cloudflare AI Online" else inpainter.activeBackend,
+                segmentBackend = if (config.mode == AiEngineMode.ONLINE && config.activeGeminiKeys().isNotEmpty()) "Gemini 3.5 Flash Lite" else segmenter.activeBackend
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            AiKeyVault.save(getApplication(), config)
+        }
+    }
+
+    fun setAiMode(mode: AiEngineMode) {
+        updateAiConfig(_uiState.value.aiConfig.copy(mode = mode))
     }
 
     fun backupToDocuments() {
@@ -1504,6 +2055,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             mask.recycle()
             return
         }
+        val cfg = _uiState.value.aiConfig
+        val useOnline = cfg.mode == AiEngineMode.ONLINE
         val preCopy = src.copy(Bitmap.Config.ARGB_8888, false)
         eraseUndoStack.add(preCopy)
         if (eraseUndoStack.size > 10) eraseUndoStack.removeAt(0).recycle()
@@ -1519,11 +2072,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch {
-            val result = inpainter.eraseObject(preCopy, mask, variationSeed = 0)
+            val result = inpainter.eraseObject(
+                source = preCopy,
+                mask = mask,
+                variationSeed = 0,
+                useOnline = useOnline,
+                cloudflareSlots = cfg.activeCloudflareSlots()
+            )
             mask.recycle()
+            _uiState.value.activePhoto?.let { p ->
+                withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
+            }
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
+                    inpaintBackend = inpainter.activeBackend,
                     isInpainting = false,
                     activeEraseBounds = null,
                     canUndoErase = eraseUndoStack.isNotEmpty(),
@@ -1535,11 +2098,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Mode "Ketuk Objek" (Tap-to-Remove) memakai yolov8n-seg.onnx lalu langsung menghapus
-     * objek tersebut dengan lama_fp32.onnx dalam sekali ketuk.
+     * Mode "Ketuk Objek" (Tap-to-Remove) memakai YOLOv8n-Seg / Gemini 3.5 Flash Lite
+     * lalu langsung menghapus objek tersebut dengan Cloudflare AI Online atau MI-GAN / LaMa Offline.
      */
     fun tapToRemoveObject(normX: Float, normY: Float) {
         val src = _uiState.value.currentBitmap ?: return
+        val cfg = _uiState.value.aiConfig
+        val useOnline = cfg.mode == AiEngineMode.ONLINE
         _uiState.update {
             it.copy(
                 isInpainting = true,
@@ -1552,7 +2117,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch {
-            val mask = segmenter.segmentObject(src, DetectedObjectType.TAP_SELECT, normX, normY)
+            val mask = segmenter.segmentObject(
+                source = src,
+                type = DetectedObjectType.TAP_SELECT,
+                tapX = normX,
+                tapY = normY,
+                useOnline = useOnline,
+                geminiKeys = cfg.activeGeminiKeys()
+            )
             val bounds = computeNormalizedMaskBounds(mask)
             if (bounds == null) {
                 mask.recycle()
@@ -1569,11 +2141,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             lastEraseMask = mask.copy(Bitmap.Config.ARGB_8888, false)
 
             _uiState.update { it.copy(activeEraseBounds = bounds, eraseSeed = 0) }
-            val result = inpainter.eraseObject(preCopy, mask, variationSeed = 0)
+            val result = inpainter.eraseObject(
+                source = preCopy,
+                mask = mask,
+                variationSeed = 0,
+                useOnline = useOnline,
+                cloudflareSlots = cfg.activeCloudflareSlots()
+            )
             mask.recycle()
+            _uiState.value.activePhoto?.let { p ->
+                withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
+            }
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
+                    inpaintBackend = inpainter.activeBackend,
+                    segmentBackend = segmenter.activeBackend,
                     isInpainting = false,
                     activeEraseBounds = null,
                     canUndoErase = eraseUndoStack.isNotEmpty(),
@@ -1590,6 +2173,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         lastPreEraseBitmap = null
         lastEraseMask?.recycle()
         lastEraseMask = null
+        _uiState.value.activePhoto?.let { p ->
+            viewModelScope.launch(Dispatchers.IO) {
+                if (eraseUndoStack.isEmpty()) {
+                    runCatching { inpaintCacheFile(p.id).delete() }
+                    withContext(Dispatchers.Main) { updateEdit { it.copy(inpaintVersion = 0) } }
+                } else {
+                    persistInpaintedBitmap(p.id, prev)
+                }
+            }
+        }
         _uiState.update {
             it.copy(
                 currentBitmap = prev,
@@ -1604,6 +2197,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun regenerateLastErase() {
         val pre = lastPreEraseBitmap ?: return
         val mask = lastEraseMask ?: return
+        val cfg = _uiState.value.aiConfig
+        val useOnline = cfg.mode == AiEngineMode.ONLINE
         val nextSeed = _uiState.value.eraseSeed + 1
         val bounds = computeNormalizedMaskBounds(mask)
         _uiState.update {
@@ -1614,13 +2209,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch {
-            val result = inpainter.eraseObject(pre, mask, variationSeed = nextSeed)
+            val result = inpainter.eraseObject(
+                source = pre,
+                mask = mask,
+                variationSeed = nextSeed,
+                useOnline = useOnline,
+                cloudflareSlots = cfg.activeCloudflareSlots()
+            )
+            _uiState.value.activePhoto?.let { p ->
+                withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
+            }
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
+                    inpaintBackend = inpainter.activeBackend,
                     isInpainting = false,
                     activeEraseBounds = null,
-                    statusMessage = "Tambalan diregenerasi (variasi #$nextSeed)"
+                    statusMessage = "Tambalan diregenerasi #$nextSeed (${inpainter.activeBackend})"
                 )
             }
         }
@@ -1628,9 +2233,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun detectDistractionsForAiErase() {
         val src = _uiState.value.currentBitmap ?: return
+        val cfg = _uiState.value.aiConfig
+        val useOnline = cfg.mode == AiEngineMode.ONLINE
         _uiState.update { it.copy(isInpainting = true) }
         viewModelScope.launch {
-            val distractionMask = segmenter.detectDistractions(src)
+            val distractionMask = segmenter.detectDistractions(
+                source = src,
+                useOnline = useOnline,
+                geminiKeys = cfg.activeGeminiKeys()
+            )
             val bounds = computeNormalizedMaskBounds(distractionMask)
             if (bounds == null) {
                 distractionMask.recycle()
@@ -1646,11 +2257,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             lastEraseMask?.recycle()
             lastEraseMask = distractionMask.copy(Bitmap.Config.ARGB_8888, false)
             _uiState.update { it.copy(activeEraseBounds = bounds, eraseSeed = 0) }
-            val result = inpainter.eraseObject(preCopy, distractionMask, variationSeed = 0)
+            val result = inpainter.eraseObject(
+                source = preCopy,
+                mask = distractionMask,
+                variationSeed = 0,
+                useOnline = useOnline,
+                cloudflareSlots = cfg.activeCloudflareSlots()
+            )
             distractionMask.recycle()
+            _uiState.value.activePhoto?.let { p ->
+                withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
+            }
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
+                    inpaintBackend = inpainter.activeBackend,
+                    segmentBackend = segmenter.activeBackend,
                     isInpainting = false,
                     activeEraseBounds = null,
                     canUndoErase = eraseUndoStack.isNotEmpty(),
@@ -1756,10 +2378,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 state.photos.filter { it.selectedInWorkspace }
             }
-            targetList.map { ExportJob(it.uri, it.displayName, it.editState) }
+            targetList.map { ExportJob(it.uri, it.displayName, it.editState, photoId = it.id) }
         } else {
             val p = state.activePhoto ?: return
-            listOf(ExportJob(p.uri, p.displayName, p.editState))
+            listOf(ExportJob(p.uri, p.displayName, p.editState, photoId = p.id))
         }
         if (jobs.isEmpty()) return
 

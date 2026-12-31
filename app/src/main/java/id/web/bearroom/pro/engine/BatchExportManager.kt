@@ -38,7 +38,8 @@ import kotlin.math.min
 data class ExportJob(
     val sourceUri: Uri,
     val displayName: String,
-    val editState: EditState
+    val editState: EditState,
+    val photoId: String = ""
 )
 
 data class ExportProgress(
@@ -149,7 +150,7 @@ object BatchExportManager {
             "${prefix}_${dateStamp}_${seq}"
         } else {
             settings.filenameTemplate
-                .ifBlank { "BearRoom_{NAMA}" }
+                .ifBlank { "{NAMA}" }
                 .replace("{NAMA}", baseName)
                 .replace("{URUT}", seq)
                 .replace("{TANGGAL}", dateStamp)
@@ -167,37 +168,88 @@ object BatchExportManager {
         cubeLut: CubeLut?,
         lutStrength: Float
     ): Uri? {
-        val fullBitmap = decodeFullResolution(context, job.sourceUri) ?: return null
+        val inpaintFile = if (job.photoId.isNotBlank()) {
+            File(context.filesDir, "inpaint_cache/${job.photoId}.png")
+        } else null
+
+        val rawBitmap = if (inpaintFile != null && inpaintFile.exists()) {
+            BitmapFactory.decodeFile(inpaintFile.absolutePath, BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            })
+        } else {
+            decodeFullResolution(context, job.sourceUri)
+        } ?: return null
+
+        // Terapkan Putar 90° (quarterTurns) & Flip sebelum tiled GPU rendering agar tile stitch bebas distorsi
+        val orientedBitmap = applyQuarterTurnsAndFlip(
+            rawBitmap,
+            job.editState.crop.quarterTurns,
+            job.editState.crop.flipHorizontal,
+            job.editState.crop.flipVertical
+        )
 
         val targetW: Int
         val targetH: Int
         if (settings.originalResolution) {
-            targetW = fullBitmap.width
-            targetH = fullBitmap.height
+            targetW = orientedBitmap.width
+            targetH = orientedBitmap.height
         } else {
-            val longEdge = maxOf(fullBitmap.width, fullBitmap.height)
+            val longEdge = maxOf(orientedBitmap.width, orientedBitmap.height)
             val desired = settings.customLongEdgePx.coerceIn(512, 8192)
             val scale = if (longEdge > desired) desired.toFloat() / longEdge else 1f
-            targetW = (fullBitmap.width * scale).toInt().coerceAtLeast(1)
-            targetH = (fullBitmap.height * scale).toInt().coerceAtLeast(1)
+            targetW = (orientedBitmap.width * scale).toInt().coerceAtLeast(1)
+            targetH = (orientedBitmap.height * scale).toInt().coerceAtLeast(1)
         }
 
-        val workingSource = if (targetW != fullBitmap.width || targetH != fullBitmap.height) {
-            Bitmap.createScaledBitmap(fullBitmap, targetW, targetH, true).also {
-                if (it !== fullBitmap) fullBitmap.recycle()
+        val workingSource = if (targetW != orientedBitmap.width || targetH != orientedBitmap.height) {
+            Bitmap.createScaledBitmap(orientedBitmap, targetW, targetH, true).also {
+                if (it !== orientedBitmap) orientedBitmap.recycle()
             }
-        } else fullBitmap
+        } else orientedBitmap
+
+        val tileState = job.editState.copy(
+            crop = job.editState.crop.copy(
+                quarterTurns = 0,
+                flipHorizontal = false,
+                flipVertical = false
+            )
+        )
+
+        val maskAtlas = if (job.photoId.isNotBlank()) {
+            val f = File(context.filesDir, "mask_cache/${job.photoId}_atlas.png")
+            if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
+        } else null
+        val subjectMask = if (job.photoId.isNotBlank()) {
+            val f = File(context.filesDir, "mask_cache/${job.photoId}_subj.png")
+            if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
+        } else null
 
         // Render via headless EGL Pbuffer tiled pipeline (2048x2048 + 32px overlap)
-        val renderedRaw = renderTiledOffscreen(workingSource, job.editState, cubeLut, lutStrength)
+        val renderedRaw = renderTiledOffscreen(workingSource, tileState, cubeLut, lutStrength, maskAtlas, subjectMask)
         workingSource.recycle()
+        maskAtlas?.recycle()
+        subjectMask?.recycle()
+
+        // Terapkan pemotongan area Crop (left/top/right/bottom) jika diubah
+        val c = job.editState.crop
+        val croppedRaw = if (c.left > 0.002f || c.top > 0.002f || c.right < 0.998f || c.bottom < 0.998f) {
+            val cx = (c.left.coerceIn(0f, 0.9f) * renderedRaw.width).toInt()
+            val cy = (c.top.coerceIn(0f, 0.9f) * renderedRaw.height).toInt()
+            val cw = ((c.right.coerceIn(c.left + 0.05f, 1f) - c.left) * renderedRaw.width).toInt().coerceIn(1, renderedRaw.width - cx)
+            val ch = ((c.bottom.coerceIn(c.top + 0.05f, 1f) - c.top) * renderedRaw.height).toInt().coerceIn(1, renderedRaw.height - cy)
+            Bitmap.createBitmap(renderedRaw, cx, cy, cw, ch).also {
+                if (it !== renderedRaw) renderedRaw.recycle()
+            }
+        } else {
+            renderedRaw
+        }
 
         // Transformasi Perspektif 4 Sudut opsional di tab Potong
         val rendered = if (job.editState.crop.useQuadTransform) {
             val q = job.editState.crop.quad
-            val out = Bitmap.createBitmap(renderedRaw.width, renderedRaw.height, Bitmap.Config.ARGB_8888)
-            val cw = renderedRaw.width.toFloat()
-            val ch = renderedRaw.height.toFloat()
+            val out = Bitmap.createBitmap(croppedRaw.width, croppedRaw.height, Bitmap.Config.ARGB_8888)
+            val cw = croppedRaw.width.toFloat()
+            val ch = croppedRaw.height.toFloat()
             val srcPts = floatArrayOf(0f, 0f, cw, 0f, cw, ch, 0f, ch)
             val dstPts = floatArrayOf(
                 q.tlX * cw, q.tlY * ch,
@@ -208,12 +260,12 @@ object BatchExportManager {
             val matrix = Matrix().apply { setPolyToPoly(srcPts, 0, dstPts, 0, 4) }
             Canvas(out).apply {
                 drawColor(0xFF09090B.toInt())
-                drawBitmap(renderedRaw, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                drawBitmap(croppedRaw, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
             }
-            renderedRaw.recycle()
+            croppedRaw.recycle()
             out
         } else {
-            renderedRaw
+            croppedRaw
         }
 
         // Lapisan Teks Bebas di kanvas (terpisah dari Watermark Ekspor)
@@ -253,11 +305,24 @@ object BatchExportManager {
         return saved
     }
 
+    private fun applyQuarterTurnsAndFlip(source: Bitmap, quarterTurns: Int, flipH: Boolean, flipV: Boolean): Bitmap {
+        val turns = ((quarterTurns % 4) + 4) % 4
+        if (turns == 0 && !flipH && !flipV) return source
+        val m = Matrix()
+        if (turns != 0) m.postRotate(turns * 90f)
+        if (flipH || flipV) m.postScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
+        val out = Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
+        if (out !== source) source.recycle()
+        return out
+    }
+
     private fun renderTiledOffscreen(
         source: Bitmap,
         state: EditState,
         cubeLut: CubeLut?,
-        lutStrength: Float
+        lutStrength: Float,
+        maskAtlas: Bitmap? = null,
+        subjectMask: Bitmap? = null
     ): Bitmap {
         val w = source.width
         val h = source.height
@@ -270,6 +335,8 @@ object BatchExportManager {
         renderer.onSurfaceChanged(null, TILE_SIZE, TILE_SIZE)
         renderer.setCubeLut(cubeLut)
         renderer.lutStrength = (lutStrength / 100f).coerceIn(0f, 1f)
+        renderer.setMaskAtlasBitmap(maskAtlas)
+        renderer.setSubjectMaskBitmap(subjectMask)
 
         val cols = ceil(w.toFloat() / TILE_SIZE).toInt()
         val rows = ceil(h.toFloat() / TILE_SIZE).toInt()
@@ -289,7 +356,7 @@ object BatchExportManager {
                 val padH = padY1 - padY0
 
                 val sub = Bitmap.createBitmap(source, padX0, padY0, padW, padH)
-                renderer.setBitmap(sub)
+                renderer.setBitmap(sub, maxSide = 0)
                 renderer.onDrawFrame(null)
                 val pixels = renderer.renderTileToPixels(state, 0f, 0f, 1f, 1f, padW, padH)
                 val tileBmp = Bitmap.createBitmap(pixels, padW, padH, Bitmap.Config.ARGB_8888)
