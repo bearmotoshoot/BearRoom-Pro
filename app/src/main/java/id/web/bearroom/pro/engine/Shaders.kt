@@ -1,0 +1,517 @@
+package id.web.bearroom.pro.engine
+
+object Shaders {
+
+    const val VERTEX_QUAD = """#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+
+uniform vec2 uZoomPanScale;     // x=scaleX, y=scaleY
+uniform vec2 uPanOffset;        // normalized screen pan
+uniform float uRotationRad;
+uniform vec2 uFlip;             // x=flipH (-1/1), y=flipV (-1/1)
+uniform vec2 uPerspective;      // x=vertical, y=horizontal
+uniform vec4 uTileUvRect;       // x=u0, y=v0, z=u1, w=v1 (for 2048x2048 tiled export)
+
+out vec2 vUv;
+out vec2 vRawUv;
+
+void main() {
+    vec2 uv = mix(uTileUvRect.xy, uTileUvRect.zw, aTexCoord);
+    vRawUv = uv;
+
+    // Centered coordinates [-0.5 .. 0.5]
+    vec2 c = uv - 0.5;
+    c *= uFlip;
+
+    // Perspective skew (Upright Vertical/Horizontal)
+    float pz = 1.0 + c.y * uPerspective.x * 0.45 + c.x * uPerspective.y * 0.45;
+    c /= max(pz, 0.25);
+
+    // Arbitrary rotation (-45..+45 deg)
+    float cs = cos(uRotationRad);
+    float sn = sin(uRotationRad);
+    c = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs);
+    vUv = c + 0.5;
+
+    vec2 pos = aPosition * uZoomPanScale + uPanOffset;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"""
+
+    /**
+     * Pass 1 (GL_RGBA16F Half-Float): Optics, Exposure, WB, Highlights/Shadows/Whites/Blacks,
+     * 4-Channel Tone Curve LUT, HSL 8-Channel Color Mixer, 3-Way Color Grading Wheels.
+     */
+    const val FRAGMENT_CORE_GRADE = """#version 300 es
+precision highp float;
+
+in vec2 vUv;
+in vec2 vRawUv;
+out vec4 fragColor;
+
+uniform sampler2D uTexture;
+uniform sampler2D uCurveLut;     // 256x1 RGBA LUT (r=R, g=G, b=B, a=Master)
+uniform sampler3D uCubeLut;      // 3D LUT (.cube) opsional
+uniform int uHasCubeLut;
+uniform float uLutStrength;      // 0..1
+uniform vec2 uTexelSize;
+
+// Show original when user holds canvas (Before/After) atau garis Split
+uniform int uShowOriginal;
+uniform int uSplitCompare;
+uniform float uSplitPos;         // 0..1
+
+// Optics
+uniform float uLensDistortion;   // -1..1
+uniform float uLensVignette;     // -1..1
+uniform int uChromaticAb;
+
+// Light
+uniform float uExposure;         // EV -5..5
+uniform float uContrast;         // -1..1
+uniform float uHighlights;       // -1..1
+uniform float uShadows;          // -1..1
+uniform float uWhites;           // -1..1
+uniform float uBlacks;           // -1..1
+
+// Color WB & Presence
+uniform float uTemp;             // -1..1
+uniform float uTint;             // -1..1
+uniform float uVibrance;         // -1..1
+uniform float uSaturation;       // -1..1
+
+// HSL 8-Channel Color Mixer: vec3(hueShift, satShift, lumShift)
+uniform vec3 uHsl[8];
+
+// 3-Way Color Grading Wheels (linear RGB tint + lum)
+uniform vec4 uGradeShadows;      // rgb=tint, a=lum
+uniform vec4 uGradeMidtones;
+uniform vec4 uGradeHighlights;
+uniform float uGradeBlending;    // 0..1
+uniform float uGradeBalance;     // -1..1
+
+// Color Calibration (RGB Primaries + Shadow Tint)
+uniform float uCalShadowTint;    // -1..1
+uniform vec2 uCalRed;            // x=hue, y=sat (-1..1)
+uniform vec2 uCalGreen;          // x=hue, y=sat (-1..1)
+uniform vec2 uCalBlue;           // x=hue, y=sat (-1..1)
+
+// Masking overlay & up to 4 active GPU mask layers
+uniform int uMaskCount;
+uniform int uMaskOverlayIndex;
+uniform vec4 uMaskGeom[4];       // xy=center/start, zw=radius/end
+uniform vec4 uMaskParams[4];     // x=type(1=linear,2=radial), y=feather, z=invert, w=rotationRad
+uniform vec4 uMaskTone[4];       // x=exposure, y=contrast, z=saturation, w=temp
+uniform float uMaskOp[4];        // +1.0 = Tambahkan (+), -1.0 = Kecualikan (-)
+
+// Indikator peringatan Clipping (segitiga Histogram)
+uniform int uShowShadowClip;
+uniform int uShowHighlightClip;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+vec2 barrelDistort(vec2 uv, float k) {
+    vec2 p = uv - 0.5;
+    float r2 = dot(p, p);
+    float f = 1.0 + k * r2 * 0.65;
+    return p * f + 0.5;
+}
+
+vec3 rgbToHsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsvToRgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+float bandWeight(float hueDeg, float centerDeg, float widthDeg) {
+    float d = abs(hueDeg - centerDeg);
+    d = min(d, 360.0 - d);
+    return clamp(1.0 - d / widthDeg, 0.0, 1.0);
+}
+
+vec3 applyWhiteBalance(vec3 c, float temp, float tint) {
+    vec3 wb = vec3(
+        1.0 + temp * 0.24 - tint * 0.05,
+        1.0 + tint * 0.16,
+        1.0 - temp * 0.26 - tint * 0.05
+    );
+    return max(c * wb, vec3(0.0));
+}
+
+vec3 applyTone(vec3 c) {
+    c *= exp2(uExposure);
+    float lum = dot(c, LUMA);
+
+    // Parametric smooth zone weights
+    float shadowW = smoothstep(0.55, 0.0, lum);
+    float highlightW = smoothstep(0.45, 1.0, lum);
+    float blackW = smoothstep(0.24, 0.0, lum);
+    float whiteW = smoothstep(0.76, 1.0, lum);
+
+    c += uShadows * shadowW * 0.42 * (0.2 + lum);
+    c += uHighlights * highlightW * 0.42;
+    c += uBlacks * blackW * 0.22;
+    c += uWhites * whiteW * 0.25;
+
+    // Soft S-curve contrast centered at mid-gray (0.18..0.5 in working space)
+    c = (c - 0.5) * (1.0 + uContrast * 0.68) + 0.5;
+    return clamp(c, 0.0, 4.0); // Preserve HDR headroom in GL_RGBA16F
+}
+
+vec3 applyCurve(vec3 c) {
+    vec3 sc = clamp(c, 0.0, 1.0);
+    float mR = texture(uCurveLut, vec2(sc.r, 0.5)).a;
+    float mG = texture(uCurveLut, vec2(sc.g, 0.5)).a;
+    float mB = texture(uCurveLut, vec2(sc.b, 0.5)).a;
+    float r = texture(uCurveLut, vec2(mR, 0.5)).r;
+    float g = texture(uCurveLut, vec2(mG, 0.5)).g;
+    float b = texture(uCurveLut, vec2(mB, 0.5)).b;
+    vec3 mapped = vec3(r, g, b);
+    return mix(mapped, c, step(1.0, c));
+}
+
+vec3 applyHslMixer(vec3 c) {
+    vec3 hsv = rgbToHsv(clamp(c, 0.0, 1.0));
+    float deg = hsv.x * 360.0;
+    const float centers[8] = float[8](0.0, 30.0, 58.0, 118.0, 180.0, 224.0, 276.0, 322.0);
+    float dHue = 0.0;
+    float dSat = 0.0;
+    float dLum = 0.0;
+    float satGate = smoothstep(0.03, 0.16, hsv.y);
+    for (int i = 0; i < 8; i++) {
+        float w = bandWeight(deg, centers[i], 38.0) * satGate;
+        dHue += uHsl[i].x * w;
+        dSat += uHsl[i].y * w;
+        dLum += uHsl[i].z * w;
+    }
+    hsv.x = fract(hsv.x + dHue * 0.085);
+    hsv.y = clamp(hsv.y * (1.0 + dSat * 0.85), 0.0, 1.0);
+    vec3 outRgb = hsvToRgb(hsv);
+    outRgb *= (1.0 + dLum * 0.45);
+    return max(outRgb, vec3(0.0));
+}
+
+vec3 applyColorGrading(vec3 c) {
+    float lum = clamp(dot(c, LUMA) + uGradeBalance * 0.25, 0.0, 1.0);
+    float blendSpan = mix(0.20, 0.55, uGradeBlending);
+    float wS = 1.0 - smoothstep(0.12, 0.12 + blendSpan, lum);
+    float wH = smoothstep(0.88 - blendSpan, 0.88, lum);
+    float wM = clamp(1.0 - max(wS, wH) * 0.85, 0.0, 1.0);
+
+    vec3 outC = c;
+    outC += uGradeShadows.rgb * wS * 0.35 + uGradeShadows.a * wS * 0.12;
+    outC += uGradeMidtones.rgb * wM * 0.28 + uGradeMidtones.a * wM * 0.12;
+    outC += uGradeHighlights.rgb * wH * 0.35 + uGradeHighlights.a * wH * 0.12;
+    return max(outC, vec3(0.0));
+}
+
+float evalMask(vec2 uv, int idx) {
+    vec4 g = uMaskGeom[idx];
+    vec4 p = uMaskParams[idx];
+    float m = 0.0;
+    if (p.x < 1.5) {
+        // Linear gradient from g.xy to g.zw
+        vec2 dir = g.zw - g.xy;
+        float lenSq = max(dot(dir, dir), 1e-4);
+        float t = dot(uv - g.xy, dir) / lenSq;
+        m = 1.0 - smoothstep(0.5 - max(p.y, 0.05) * 0.5, 0.5 + max(p.y, 0.05) * 0.5, t);
+    } else {
+        // Radial oval mask with rotation
+        vec2 d = uv - g.xy;
+        float cs = cos(-p.w);
+        float sn = sin(-p.w);
+        d = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+        float dist = length(d / max(g.zw, vec2(0.02)));
+        float inner = max(0.0, 1.0 - max(p.y, 0.05));
+        m = 1.0 - smoothstep(inner, 1.0, dist);
+    }
+    return p.z > 0.5 ? (1.0 - m) : m;
+}
+
+void main() {
+    vec2 uv = barrelDistort(vUv, uLensDistortion);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        fragColor = vec4(0.035, 0.035, 0.043, 1.0); // Carbon #09090B
+        return;
+    }
+
+    vec3 color;
+    if (uChromaticAb == 1) {
+        vec2 off = (uv - 0.5) * uTexelSize * 3.5;
+        float r = texture(uTexture, uv + off).r;
+        float g = texture(uTexture, uv).g;
+        float b = texture(uTexture, uv - off).b;
+        color = vec3(r, g, b);
+    } else {
+        color = texture(uTexture, uv).rgb;
+    }
+
+    if (uShowOriginal == 1 || (uSplitCompare == 1 && vRawUv.x < uSplitPos)) {
+        fragColor = vec4(color, 1.0);
+        return;
+    }
+
+    // Lens vignette correction
+    float dCenter = length((uv - 0.5) * 1.414);
+    color *= (1.0 + uLensVignette * smoothstep(0.35, 1.0, dCenter) * 0.35);
+
+    // Core 16-bit Half-Float grading
+    color = applyWhiteBalance(color, uTemp, uTint);
+    color = applyTone(color);
+    color = applyCurve(color);
+    color = applyHslMixer(color);
+    color = applyColorGrading(color);
+
+    // Color Calibration (Shadow Tint + RGB Primaries)
+    float calLum = clamp(dot(color, LUMA), 0.0, 1.0);
+    float calShMask = 1.0 - smoothstep(0.0, 0.45, calLum);
+    color.g -= uCalShadowTint * 0.12 * calShMask;
+    color.r += uCalShadowTint * 0.06 * calShMask;
+    color.b += uCalShadowTint * 0.06 * calShMask;
+    vec3 cb = color;
+    color.r = max(0.0, cb.r * (1.0 + uCalRed.y * 0.28) + cb.g * (uCalGreen.x * 0.24) + cb.b * (uCalBlue.x * 0.24));
+    color.g = max(0.0, cb.g * (1.0 + uCalGreen.y * 0.28) + cb.r * (uCalRed.x * 0.24) - cb.b * (uCalBlue.x * 0.12));
+    color.b = max(0.0, cb.b * (1.0 + uCalBlue.y * 0.28) - cb.r * (uCalRed.x * 0.14) - cb.g * (uCalGreen.x * 0.14));
+
+    // 3D LUT (.cube) trilinear hardware lookup
+    if (uHasCubeLut == 1 && uLutStrength > 0.001) {
+        vec3 lutColor = texture(uCubeLut, clamp(color, 0.0, 1.0)).rgb;
+        color = mix(color, lutColor, clamp(uLutStrength, 0.0, 1.0));
+    }
+
+    // Vibrance (protects skin tones & already-saturated colors)
+    float luma = dot(color, LUMA);
+    float maxC = max(color.r, max(color.g, color.b));
+    float minC = min(color.r, min(color.g, color.b));
+    float sat = (maxC - minC) / (maxC + 1e-4);
+    float vibAmt = uVibrance * (1.0 - sat * 0.72);
+    color = mix(vec3(luma), color, max(0.0, 1.0 + uSaturation + vibAmt * 0.65));
+
+    // Terapkan hingga 4 layer mask aktif dengan operasi Tambahkan (+) / Kecualikan (-)
+    float compositeMask = 0.0;
+    vec4 activeTone = vec4(0.0);
+    float overlayAlpha = 0.0;
+    for (int i = 0; i < 4; i++) {
+        if (i >= uMaskCount) break;
+        float mw = evalMask(uv, i);
+        if (uMaskOp[i] < 0.0) {
+            compositeMask = clamp(compositeMask * (1.0 - mw), 0.0, 1.0);
+        } else {
+            compositeMask = clamp(max(compositeMask, mw), 0.0, 1.0);
+            activeTone = uMaskTone[i];
+        }
+        if (i == uMaskOverlayIndex) {
+            overlayAlpha = compositeMask * 0.34;
+        }
+    }
+    if (compositeMask > 0.001) {
+        vec3 mc = color * exp2(activeTone.x * 1.5);
+        mc = (mc - 0.5) * (1.0 + activeTone.y * 0.45) + 0.5;
+        mc = applyWhiteBalance(mc, activeTone.w * 0.6, 0.0);
+        float ml = dot(mc, LUMA);
+        mc = mix(vec3(ml), mc, max(0.0, 1.0 + activeTone.z));
+        color = mix(color, mc, compositeMask);
+    }
+    if (overlayAlpha > 0.001) {
+        color = mix(color, vec3(0.133, 0.827, 0.933), overlayAlpha); // Overlay Cyan #22D3EE
+    }
+
+    // Zebra indikator Clipping Bayangan (Biru Cyan) & Sorotan (Merah)
+    if (uShowHighlightClip == 1 && (color.r >= 0.992 && color.g >= 0.992 && color.b >= 0.992)) {
+        color = vec3(0.937, 0.267, 0.267);
+    }
+    if (uShowShadowClip == 1 && (color.r <= 0.008 && color.g <= 0.008 && color.b <= 0.008)) {
+        color = vec3(0.133, 0.827, 0.933);
+    }
+
+    fragColor = vec4(max(color, vec3(0.0)), 1.0);
+}
+"""
+
+    /**
+     * Pass 2 (Final Screen / Tile Export Output):
+     * Texture, Clarity, Dehaze, Edge-Aware Sharpening, Noise Reduction,
+     * Lens Blur (Radial / Tilt-Shift Bokeh), Vignette, Film Grain,
+     * and anti-banding 16-bit -> 8-bit Hash Dithering.
+     */
+    const val FRAGMENT_FINISH = """#version 300 es
+precision highp float;
+
+in vec2 vUv;
+in vec2 vRawUv;
+out vec4 fragColor;
+
+uniform sampler2D uTexture;
+uniform vec2 uTexelSize;
+uniform int uShowOriginal;
+
+// Effects
+uniform float uTextureAmt;       // -1..1
+uniform float uClarity;          // -1..1
+uniform float uDehaze;           // -1..1
+uniform float uVignetteAmount;   // -1..1
+uniform float uVignetteMid;      // 0..1
+uniform float uVignetteRound;    // -1..1
+uniform float uVignetteFeather;  // 0..1
+uniform float uVignetteHigh;     // 0..1
+uniform float uGrainAmount;      // 0..1
+uniform float uGrainSize;        // 0..1
+uniform float uGrainRough;       // 0..1
+
+// Detail
+uniform float uSharpenAmt;       // 0..1.5
+uniform float uSharpenRadius;    // 0.5..3.0
+uniform float uSharpenDetail;    // 0..1
+uniform float uSharpenMask;      // 0..1
+uniform float uNoiseLuma;        // 0..1
+uniform float uNoiseColor;       // 0..1
+
+// Lens Blur
+uniform int uBlurMode;           // 0=off, 1=radial, 2=tilt-shift
+uniform float uBlurAmount;       // 0..1
+uniform float uBokehBoost;       // 0..1
+uniform float uBlurFeather;      // 0..1
+uniform vec2 uFocusCenter;
+uniform vec2 uFocusRadius;
+uniform float uTiltAngleRad;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float evalBlurFactor(vec2 uv) {
+    if (uBlurMode == 0 || uBlurAmount <= 0.001) return 0.0;
+    vec2 d = uv - uFocusCenter;
+    float f = max(uBlurFeather, 0.08);
+    if (uBlurMode == 1) {
+        float dist = length(d / max(uFocusRadius, vec2(0.05)));
+        return smoothstep(1.0 - f * 0.7, 1.0 + f * 0.9, dist) * uBlurAmount;
+    } else {
+        float cs = cos(-uTiltAngleRad);
+        float sn = sin(-uTiltAngleRad);
+        float yDist = abs(d.x * sn + d.y * cs) / max(uFocusRadius.y, 0.05);
+        return smoothstep(1.0 - f * 0.7, 1.0 + f * 0.9, yDist) * uBlurAmount;
+    }
+}
+
+void main() {
+    vec3 center = texture(uTexture, vRawUv).rgb;
+    if (uShowOriginal == 1) {
+        fragColor = vec4(center, 1.0);
+        return;
+    }
+
+    // Multi-tap neighborhood for Texture / Clarity / Sharpening / Denoise
+    float rad = max(uSharpenRadius, 0.6);
+    vec2 t1 = uTexelSize * rad;
+    vec2 t2 = uTexelSize * (rad * 3.0);
+
+    vec3 n = texture(uTexture, vRawUv + vec2(0.0, t1.y)).rgb;
+    vec3 s = texture(uTexture, vRawUv - vec2(0.0, t1.y)).rgb;
+    vec3 e = texture(uTexture, vRawUv + vec2(t1.x, 0.0)).rgb;
+    vec3 w = texture(uTexture, vRawUv - vec2(t1.x, 0.0)).rgb;
+    vec3 blurFine = (n + s + e + w) * 0.25;
+
+    vec3 nw = texture(uTexture, vRawUv + vec2(-t2.x, t2.y)).rgb;
+    vec3 ne = texture(uTexture, vRawUv + vec2(t2.x, t2.y)).rgb;
+    vec3 sw = texture(uTexture, vRawUv + vec2(-t2.x, -t2.y)).rgb;
+    vec3 se = texture(uTexture, vRawUv + vec2(t2.x, -t2.y)).rgb;
+    vec3 blurWide = (nw + ne + sw + se) * 0.25;
+
+    vec3 outColor = center;
+
+    // Color & Luminance Noise Reduction (edge-aware)
+    float edgeMag = length(center - blurFine);
+    if (uNoiseLuma > 0.01) {
+        float flatW = 1.0 - smoothstep(0.02, 0.14, edgeMag);
+        outColor = mix(outColor, blurFine, uNoiseLuma * 0.55 * flatW);
+    }
+    if (uNoiseColor > 0.01) {
+        float l0 = dot(outColor, LUMA);
+        vec3 chromaAvg = blurWide - vec3(dot(blurWide, LUMA));
+        outColor = vec3(l0) + mix(outColor - vec3(l0), chromaAvg, uNoiseColor * 0.6);
+    }
+
+    // Dehaze (dark-channel contrast stretch + gentle saturation boost)
+    if (abs(uDehaze) > 0.001) {
+        float d = uDehaze * 0.28;
+        outColor = clamp((outColor - d) / max(1.0 - d, 0.2), 0.0, 1.5);
+        float dl = dot(outColor, LUMA);
+        outColor = mix(vec3(dl), outColor, 1.0 + uDehaze * 0.22);
+    }
+
+    // Texture (fine local contrast) & Clarity (midtone wide local contrast)
+    float lum = dot(outColor, LUMA);
+    float midMask = 1.0 - abs(lum - 0.5) * 1.4;
+    outColor += (center - blurFine) * (uTextureAmt * 0.85);
+    outColor += (center - blurWide) * (uClarity * 0.65 * max(midMask, 0.15));
+
+    // Edge-aware Unsharp Mask Sharpening
+    if (uSharpenAmt > 0.001) {
+        vec3 high = center - blurFine;
+        float maskW = smoothstep(uSharpenMask * 0.08, uSharpenMask * 0.08 + 0.06, edgeMag);
+        float detailGain = 0.7 + uSharpenDetail * 0.9;
+        outColor += high * (uSharpenAmt * 0.85 * detailGain * maskW);
+    }
+
+    // Radial / Tilt-Shift Lens Blur with specular Bokeh Boost
+    float blurF = evalBlurFactor(vRawUv);
+    if (blurF > 0.01) {
+        vec3 acc = vec3(0.0);
+        float wSum = 0.0;
+        float spread = blurF * 14.0;
+        for (int i = 0; i < 12; i++) {
+            float angle = float(i) * 0.52359877;
+            float ring = (mod(float(i), 2.0) < 0.5) ? 0.58 : 1.0;
+            vec2 offset = vec2(cos(angle), sin(angle)) * uTexelSize * spread * ring;
+            vec3 tap = texture(uTexture, clamp(vRawUv + offset, 0.0, 1.0)).rgb;
+            float tapLuma = dot(tap, LUMA);
+            float bokehW = 1.0 + pow(max(tapLuma - 0.55, 0.0), 2.0) * (uBokehBoost * 10.0);
+            acc += tap * bokehW;
+            wSum += bokehW;
+        }
+        outColor = mix(outColor, acc / max(wSum, 1.0), clamp(blurF * 1.15, 0.0, 1.0));
+    }
+
+    // Vignette
+    if (abs(uVignetteAmount) > 0.001) {
+        vec2 vp = vRawUv - 0.5;
+        vp.x *= mix(1.35, 0.85, (uVignetteRound + 1.0) * 0.5);
+        float dist = length(vp) * 1.45;
+        float feather = max(uVignetteFeather, 0.12) * 0.65;
+        float vig = smoothstep(uVignetteMid - feather * 0.5, uVignetteMid + feather, dist);
+        float highProtect = 1.0 - smoothstep(0.65, 1.0, dot(outColor, LUMA)) * uVignetteHigh;
+        outColor *= clamp(1.0 + uVignetteAmount * vig * 0.72 * highProtect, 0.08, 1.65);
+    }
+
+    // Film Grain
+    if (uGrainAmount > 0.001) {
+        float scale = mix(1.8, 0.55, uGrainSize);
+        float g1 = hash12(floor(gl_FragCoord.xy * scale)) - 0.5;
+        float g2 = hash12(floor(gl_FragCoord.xy * scale * 0.5) + 17.3) - 0.5;
+        float grain = mix(g1, (g1 + g2) * 0.7, uGrainRough);
+        outColor += vec3(grain * uGrainAmount * 0.14);
+    }
+
+    // Anti-banding triangular dither (16-bit GL_RGBA16F -> 8-bit display/export)
+    float dither = (hash12(gl_FragCoord.xy) + hash12(gl_FragCoord.xy + 11.7) - 1.0) / 255.0;
+    fragColor = vec4(clamp(outColor + dither, 0.0, 1.0), 1.0);
+}
+"""
+}

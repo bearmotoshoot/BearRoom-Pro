@@ -1,0 +1,6 @@
+{
+  "name": "BearRoom Pro",
+  "description": "Ultra-fast offline RAW/photo editor and AI eraser built with Kotlin, Jetpack Compose, OpenGL ES 3.0 16-bit shaders, and ONNX Runtime Mobile — featuring an interactive web editor preview and complete downloadable Android Studio project.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
