@@ -177,15 +177,15 @@ vec3 applyTone(vec3 c) {
 }
 
 vec3 applyCurve(vec3 c) {
-    vec3 sc = clamp(c, 0.0, 1.0);
-    float mR = texture(uCurveLut, vec2(sc.r, 0.5)).a;
-    float mG = texture(uCurveLut, vec2(sc.g, 0.5)).a;
-    float mB = texture(uCurveLut, vec2(sc.b, 0.5)).a;
+    vec3 u = (clamp(c, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
+    float mR = (texture(uCurveLut, vec2(u.r, 0.5)).a * 255.0 + 0.5) / 256.0;
+    float mG = (texture(uCurveLut, vec2(u.g, 0.5)).a * 255.0 + 0.5) / 256.0;
+    float mB = (texture(uCurveLut, vec2(u.b, 0.5)).a * 255.0 + 0.5) / 256.0;
     float r = texture(uCurveLut, vec2(mR, 0.5)).r;
     float g = texture(uCurveLut, vec2(mG, 0.5)).g;
     float b = texture(uCurveLut, vec2(mB, 0.5)).b;
     vec3 mapped = vec3(r, g, b);
-    return mix(mapped, c, step(1.0, c));
+    return mapped + max(c - 1.0, vec3(0.0));
 }
 
 vec3 applyHslMixer(vec3 c) {
@@ -294,7 +294,7 @@ vec3 applyMaskGrade(vec3 c, vec4 tone1, vec4 tone2) {
 void main() {
     vec2 uv = barrelDistort(vUv, uLensDistortion);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        fragColor = vec4(0.035, 0.035, 0.043, 1.0); // Carbon #09090B
+        fragColor = vec4(0.055, 0.055, 0.055, 1.0); // Neutral #0E0E0E
         return;
     }
 
@@ -378,7 +378,7 @@ void main() {
         }
     }
     if (overlayAlpha > 0.001) {
-        color = mix(color, vec3(0.133, 0.827, 0.933), overlayAlpha); // Overlay Cyan #22D3EE
+        color = mix(color, vec3(0.90, 0.22, 0.24), overlayAlpha); // Overlay Merah klasik Lightroom
     }
 
     // Zebra indikator Clipping Bayangan (Biru Cyan) & Sorotan (Merah)

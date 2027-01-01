@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -74,6 +75,12 @@ fun ToneCurveView(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
+        val neutralChipColors = FilterChipDefaults.filterChipColors(
+            containerColor = BearColors.SurfaceElevated,
+            labelColor = BearColors.TextSecondary,
+            selectedContainerColor = BearColors.CyanGlow,
+            selectedLabelColor = BearColors.TextPrimary
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -83,11 +90,13 @@ fun ToneCurveView(
                 FilterChip(
                     selected = toneCurve.mode == CurveMode.POINT,
                     onClick = { onChange(toneCurve.copy(mode = CurveMode.POINT)) },
+                    colors = neutralChipColors,
                     label = { Text("Kurva Titik", fontSize = 11.sp) }
                 )
                 FilterChip(
                     selected = toneCurve.mode == CurveMode.PARAMETRIC,
                     onClick = { onChange(toneCurve.copy(mode = CurveMode.PARAMETRIC)) },
+                    colors = neutralChipColors,
                     label = { Text("Parametrik", fontSize = 11.sp) }
                 )
             }
@@ -104,6 +113,7 @@ fun ToneCurveView(
                     FilterChip(
                         selected = activeChannel == idx,
                         onClick = { activeChannel = idx },
+                        colors = neutralChipColors,
                         label = { Text(label, fontSize = 11.sp, color = if (activeChannel == idx) channelColors[idx] else BearColors.TextSecondary) }
                     )
                 }
@@ -137,13 +147,38 @@ fun ToneCurveView(
                                 val pts = currentPoints
                                 val nx = (offset.x / size.width).coerceIn(0f, 1f)
                                 val ny = (1f - offset.y / size.height).coerceIn(0f, 1f)
-                                val hit = pts.indexOfFirst { hypot(it.x - nx, it.y - ny) < 0.09f }
-                                if (hit >= 0) {
-                                    draggingIndex = hit
-                                } else if (pts.size < 16) {
-                                    val updated = (pts + CurvePoint(nx, ny)).sortedBy { it.x }
-                                    draggingIndex = updated.indexOfFirst { it.x == nx && it.y == ny }
-                                    updatePoints(updated)
+                                val nearestIdx = pts.indices.minByOrNull { i ->
+                                    hypot(pts[i].x - nx, pts[i].y - ny)
+                                } ?: -1
+                                val nearestDist = if (nearestIdx >= 0) hypot(pts[nearestIdx].x - nx, pts[nearestIdx].y - ny) else 999f
+                                when {
+                                    nearestIdx >= 0 && nearestDist < 0.10f -> {
+                                        draggingIndex = nearestIdx
+                                    }
+                                    nx <= 0.05f && pts.isNotEmpty() -> {
+                                        // Langsung tangkap titik ujung shadow agar tidak muncul titik mepet 0.02f
+                                        draggingIndex = 0
+                                        val mutable = pts.toMutableList()
+                                        mutable[0] = CurvePoint(0f, ny)
+                                        updatePoints(mutable)
+                                    }
+                                    nx >= 0.95f && pts.isNotEmpty() -> {
+                                        // Langsung tangkap titik ujung highlight agar tidak muncul titik mepet 0.98f
+                                        draggingIndex = pts.lastIndex
+                                        val mutable = pts.toMutableList()
+                                        mutable[pts.lastIndex] = CurvePoint(1f, ny)
+                                        updatePoints(mutable)
+                                    }
+                                    pts.size < 16 -> {
+                                        val safeX = nx.coerceIn(0.05f, 0.95f)
+                                        if (pts.any { kotlin.math.abs(it.x - safeX) < 0.03f }) {
+                                            draggingIndex = pts.indices.minByOrNull { kotlin.math.abs(pts[it].x - safeX) } ?: -1
+                                        } else {
+                                            val updated = (pts + CurvePoint(safeX, ny)).sortedBy { it.x }
+                                            draggingIndex = updated.indexOfFirst { kotlin.math.abs(it.x - safeX) < 0.0005f }
+                                            updatePoints(updated)
+                                        }
+                                    }
                                 }
                             },
                             onDragEnd = { draggingIndex = -1 },
@@ -155,9 +190,16 @@ fun ToneCurveView(
                                 val nx = (change.position.x / size.width).coerceIn(0f, 1f)
                                 val ny = (1f - change.position.y / size.height).coerceIn(0f, 1f)
                                 val mutable = pts.toMutableList()
-                                val minX = if (draggingIndex == 0) 0f else mutable[draggingIndex - 1].x + 0.02f
-                                val maxX = if (draggingIndex == mutable.lastIndex) 1f else mutable[draggingIndex + 1].x - 0.02f
-                                mutable[draggingIndex] = CurvePoint(nx.coerceIn(minX, maxX), ny)
+                                val clampedX = when (draggingIndex) {
+                                    0 -> 0f
+                                    mutable.lastIndex -> 1f
+                                    else -> {
+                                        val minX = mutable[draggingIndex - 1].x + 0.03f
+                                        val maxX = mutable[draggingIndex + 1].x - 0.03f
+                                        nx.coerceIn(minX, maxX.coerceAtLeast(minX))
+                                    }
+                                }
+                                mutable[draggingIndex] = CurvePoint(clampedX, ny)
                                 updatePoints(mutable)
                             }
                         )

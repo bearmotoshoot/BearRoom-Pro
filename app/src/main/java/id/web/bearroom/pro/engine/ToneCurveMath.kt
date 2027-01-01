@@ -29,7 +29,7 @@ object ToneCurveMath {
             val ys = FloatArray(n) { sorted[it].y }
             val m = FloatArray(n)
 
-            // Monotone Cubic Hermite tangents (Fritsch-Carlson) agar tidak overshoot
+            // Monotone Cubic Hermite tangents (Fritsch-Carlson lengkap) agar tidak overshoot / anjlok di highlight
             val dx = FloatArray(n - 1) { (xs[it + 1] - xs[it]).coerceAtLeast(1e-5f) }
             val dy = FloatArray(n - 1) { ys[it + 1] - ys[it] }
             val sec = FloatArray(n - 1) { dy[it] / dx[it] }
@@ -38,6 +38,22 @@ object ToneCurveMath {
             m[n - 1] = sec[n - 2]
             for (i in 1 until n - 1) {
                 m[i] = if (sec[i - 1] * sec[i] <= 0f) 0f else (sec[i - 1] + sec[i]) * 0.5f
+            }
+            for (i in 0 until n - 1) {
+                val s = sec[i]
+                if (kotlin.math.abs(s) < 1e-6f) {
+                    m[i] = 0f
+                    m[i + 1] = 0f
+                } else {
+                    val alpha = m[i] / s
+                    val beta = m[i + 1] / s
+                    val h2 = alpha * alpha + beta * beta
+                    if (h2 > 9f) {
+                        val tau = 3f / kotlin.math.sqrt(h2)
+                        m[i] = tau * alpha * s
+                        m[i + 1] = tau * beta * s
+                    }
+                }
             }
 
             for (k in 0 until 256) {

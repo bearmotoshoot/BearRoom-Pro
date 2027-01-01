@@ -35,6 +35,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     @Volatile var lutStrength: Float = 0.85f
     @Volatile var showShadowClip: Boolean = false
     @Volatile var showHighlightClip: Boolean = false
+    @Volatile var applyCropPreview: Boolean = true
     @Volatile var activeMaskOverlayIndex: Int = -1
     @Volatile var zoom: Float = 1f
     @Volatile var panX: Float = 0f
@@ -346,13 +347,25 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-        val imgAspect = effW.toFloat() / effH.toFloat()
+        val c = state.crop
+        val hasCropRect = applyCropPreview && (c.left > 0.001f || c.top > 0.001f || c.right < 0.999f || c.bottom < 0.999f)
+        val cl = if (hasCropRect) c.left.coerceIn(0f, 0.95f) else 0f
+        val ct = if (hasCropRect) c.top.coerceIn(0f, 0.95f) else 0f
+        val cr = if (hasCropRect) c.right.coerceIn(cl + 0.05f, 1f) else 1f
+        val cb = if (hasCropRect) c.bottom.coerceIn(ct + 0.05f, 1f) else 1f
+        val cropEffW = (effW * (cr - cl)).coerceAtLeast(1f)
+        val cropEffH = (effH * (cb - ct)).coerceAtLeast(1f)
+
+        val imgAspect = cropEffW / cropEffH
         val viewAspect = viewportWidth.toFloat() / viewportHeight.toFloat()
         val fitX = min(1f, imgAspect / viewAspect)
         val fitY = min(1f, viewAspect / imgAspect)
 
+        // fboTexId disimpan bottom-up (v=0 bawah, v=1 atas), sedangkan crop top/bottom top-down
+        val finishTileRect = if (hasCropRect) floatArrayOf(cl, 1f - cb, cr, 1f - ct) else floatArrayOf(0f, 0f, 1f, 1f)
+
         GLES30.glUseProgram(progFinish)
-        bindFinishUniforms(state, fitX * zoom, fitY * zoom, panX, panY)
+        bindFinishUniforms(state, fitX * zoom, fitY * zoom, panX, panY, finishTileRect)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
         GLES30.glUniform1i(fTexture, 0)
@@ -644,13 +657,18 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         }
     }
 
-    private fun bindFinishUniforms(state: EditState, scaleX: Float, scaleY: Float, offX: Float, offY: Float) {
+    private fun bindFinishUniforms(
+        state: EditState,
+        scaleX: Float, scaleY: Float,
+        offX: Float, offY: Float,
+        tileRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+    ) {
         GLES30.glUniform2f(fZoomPanScale, scaleX, scaleY)
         GLES30.glUniform2f(fPanOffset, offX, offY)
         GLES30.glUniform1f(fRotationRad, 0f)
         GLES30.glUniform2f(fFlip, 1f, 1f)
         GLES30.glUniform2f(fPerspective, 0f, 0f)
-        GLES30.glUniform4f(fTileUvRect, 0f, 0f, 1f, 1f)
+        GLES30.glUniform4f(fTileUvRect, tileRect[0], tileRect[1], tileRect[2], tileRect[3])
         GLES30.glUniform1f(fSrcAspect, 1f)
         GLES30.glUniform2f(fEffSize, 1f, 1f)
         GLES30.glUniform2f(fTexelSize, 1f / fboWidth.coerceAtLeast(1), 1f / fboHeight.coerceAtLeast(1))

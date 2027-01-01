@@ -30,6 +30,7 @@ android {
 
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -65,11 +66,25 @@ android {
     androidResources {
         // Jangan kompres model ONNX agar mmap load dari assets instan & hemat RAM
         noCompress += listOf("onnx", "ort")
+        // Pangkas resource bahasa bawaan library yang tidak dipakai agar APK lebih ramping
+        localeFilters += listOf("id", "en")
     }
 
     packaging {
+        jniLibs {
+            // Kompres .so (ONNX Runtime) di dalam APK agar ukuran file APK jauh lebih kecil
+            useLegacyPackaging = true
+        }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += listOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/*.version",
+                "META-INF/INDEX.LIST",
+                "DebugProbesKt.bin"
+            )
         }
     }
 }

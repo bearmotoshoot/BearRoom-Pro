@@ -52,9 +52,13 @@ import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Details
 import androidx.compose.material.icons.outlined.Flag
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.Gradient
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Landscape
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Palette
@@ -85,6 +89,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -113,6 +118,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.Shadow
@@ -173,6 +179,7 @@ fun EditorScreen(
     var confirmResetAll by remember { mutableStateOf(false) }
     var cropBeforeSnapshot by remember { mutableStateOf(state.activeEdit.crop) }
     var lastBlurMode by remember { mutableStateOf(LensBlurMode.AUTO_SUBJECT) }
+    var toolsHidden by remember { mutableStateOf(false) }
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
     val activeBrushPoints = remember { mutableStateListOf<Offset>() }
     val activeMaskBrushPoints = remember { mutableStateListOf<Offset>() }
@@ -200,16 +207,20 @@ fun EditorScreen(
         ToneCurveMath.computeLiveHistogram(histSamples, state.activeEdit)
     }
 
-    val photoRect = remember(state.currentBitmap, state.activeEdit.crop.quarterTurns, canvasSize, zoom, panX, panY) {
+    val photoRect = remember(state.currentBitmap, state.activeEdit.crop, state.activeTab, canvasSize, zoom, panX, panY) {
         val bmp = state.currentBitmap
         val vw = canvasSize.width.toFloat().coerceAtLeast(1f)
         val vh = canvasSize.height.toFloat().coerceAtLeast(1f)
         if (bmp == null) {
             PhotoDisplayRect(0f, 0f, vw, vh)
         } else {
-            val oddTurns = ((state.activeEdit.crop.quarterTurns % 2) + 2) % 2 == 1
-            val effW = (if (oddTurns) bmp.height else bmp.width).toFloat().coerceAtLeast(1f)
-            val effH = (if (oddTurns) bmp.width else bmp.height).toFloat().coerceAtLeast(1f)
+            val c = state.activeEdit.crop
+            val oddTurns = ((c.quarterTurns % 2) + 2) % 2 == 1
+            val baseW = (if (oddTurns) bmp.height else bmp.width).toFloat().coerceAtLeast(1f)
+            val baseH = (if (oddTurns) bmp.width else bmp.height).toFloat().coerceAtLeast(1f)
+            val applyCrop = state.activeTab != EditorTab.CROP && (c.left > 0.001f || c.top > 0.001f || c.right < 0.999f || c.bottom < 0.999f)
+            val effW = if (applyCrop) (baseW * (c.right - c.left).coerceAtLeast(0.05f)) else baseW
+            val effH = if (applyCrop) (baseH * (c.bottom - c.top).coerceAtLeast(0.05f)) else baseH
             val imgAspect = effW / effH
             val viewAspect = vw / vh
             val fitX = kotlin.math.min(1f, imgAspect / viewAspect)
@@ -246,15 +257,16 @@ fun EditorScreen(
     }
 
     LaunchedEffect(
-        state.activeEdit, zoom, panX, panY, showOriginal,
+        state.activeEdit, state.activeTab, zoom, panX, panY, showOriginal,
         state.splitCompare, splitPos, state.lutStrength,
         state.activeMaskIndex, state.showMaskOverlay,
         state.showShadowClip, state.showHighlightClip
     ) {
         renderer.editState = state.activeEdit
-        renderer.zoom = zoom
-        renderer.panX = panX
-        renderer.panY = panY
+        renderer.applyCropPreview = state.activeTab != EditorTab.CROP
+        renderer.zoom = if (state.activeTab == EditorTab.CROP) 1f else zoom
+        renderer.panX = if (state.activeTab == EditorTab.CROP) 0f else panX
+        renderer.panY = if (state.activeTab == EditorTab.CROP) 0f else panY
         renderer.showOriginal = showOriginal
         renderer.splitCompare = state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP
         renderer.splitPos = splitPos
@@ -324,6 +336,14 @@ fun EditorScreen(
                             modifier = Modifier.size(19.dp)
                         )
                     }
+                }
+                IconButton(onClick = { toolsHidden = !toolsHidden }, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        if (toolsHidden) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                        if (toolsHidden) "Tampilkan Alat" else "Sembunyikan Alat",
+                        tint = if (toolsHidden) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
                 IconButton(onClick = { viewModel.undo() }, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Outlined.Undo, "Urungkan", tint = BearColors.TextSecondary, modifier = Modifier.size(20.dp))
@@ -401,36 +421,23 @@ fun EditorScreen(
             }
         }
 
-        // Kanvas Tengah (~60% tinggi layar ala Lightroom)
+        // Kanvas Tengah (~60% tinggi layar, atau 100% penuh saat alat disembunyikan)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.60f)
+                .weight(if (toolsHidden) 1f else 0.60f)
                 .background(BearColors.Background)
                 .onSizeChanged { canvasSize = it }
                 .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode, state.tapSelectActive) {
-                    if (state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode || state.tapSelectActive) return@pointerInput
+                    if (state.activeTab == EditorTab.CROP || state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode || state.tapSelectActive) return@pointerInput
                     detectTransformGestures { _, pan, gestureZoom, _ ->
-                        if (state.activeTab == EditorTab.CROP) {
-                            val cur = state.activeEdit.crop
-                            val nextZoom = (cur.zoom * gestureZoom).coerceIn(1f, 5f)
-                            val nextPanX = (cur.panX + (pan.x / size.width) * 2f).coerceIn(-1f, 1f)
-                            val nextPanY = (cur.panY + (pan.y / size.height) * 2f).coerceIn(-1f, 1f)
-                            zoom = nextZoom
-                            panX = nextPanX
-                            panY = -nextPanY
-                            viewModel.updateEdit {
-                                it.copy(crop = it.crop.copy(zoom = nextZoom, panX = nextPanX, panY = nextPanY))
-                            }
-                        } else {
-                            zoom = (zoom * gestureZoom).coerceIn(1f, 10f)
-                            panX += (pan.x / size.width) * 2f
-                            panY -= (pan.y / size.height) * 2f
-                        }
+                        zoom = (zoom * gestureZoom).coerceIn(1f, 10f)
+                        panX += (pan.x / size.width) * 2f
+                        panY -= (pan.y / size.height) * 2f
                     }
                 }
                 .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode) {
-                    if (state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode) return@pointerInput
+                    if (state.activeTab == EditorTab.CROP || state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode) return@pointerInput
                     detectTapGestures(
                         onDoubleTap = {
                             if (zoom > 1.2f) {
@@ -1050,11 +1057,51 @@ fun EditorScreen(
                             val sy = photoRect.toScreenY(activeMask.startY)
                             val ex = photoRect.toScreenX(activeMask.endX)
                             val ey = photoRect.toScreenY(activeMask.endY)
-                            drawLine(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(sx, sy), Offset(ex, ey), strokeWidth = 2.2f)
-                            drawCircle(BearColors.Background, radius = 10f, center = Offset(sx, sy))
-                            drawCircle(BearColors.PrimaryCyan, radius = 10f, center = Offset(sx, sy), style = Stroke(2.5f))
-                            drawCircle(BearColors.Background, radius = 10f, center = Offset(ex, ey))
-                            drawCircle(BearColors.PrimaryCyan, radius = 10f, center = Offset(ex, ey), style = Stroke(2.5f))
+                            val mx = (sx + ex) * 0.5f
+                            val my = (sy + ey) * 0.5f
+                            val dx = ex - sx
+                            val dy = ey - sy
+                            val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+                            // Vektor tegak lurus untuk 3 garis sejajar autentik Lightroom (100% | 50% | 0%)
+                            val nx = -dy / len
+                            val ny = dx / len
+                            val halfSpan = maxOf(photoRect.width, photoRect.height)
+                            val dashed = PathEffect.dashPathEffect(floatArrayOf(12f, 9f), 0f)
+
+                            // Garis batas efek penuh 100% (start)
+                            drawLine(
+                                color = BearColors.TextPrimary.copy(alpha = 0.72f),
+                                start = Offset(sx - nx * halfSpan, sy - ny * halfSpan),
+                                end = Offset(sx + nx * halfSpan, sy + ny * halfSpan),
+                                strokeWidth = 1.6f,
+                                pathEffect = dashed
+                            )
+                            // Garis batas tengah 50% (solid)
+                            drawLine(
+                                color = BearColors.PrimaryCyan.copy(alpha = 0.92f),
+                                start = Offset(mx - nx * halfSpan, my - ny * halfSpan),
+                                end = Offset(mx + nx * halfSpan, my + ny * halfSpan),
+                                strokeWidth = 2.0f
+                            )
+                            // Garis batas efek memudar 0% (end)
+                            drawLine(
+                                color = BearColors.TextSecondary.copy(alpha = 0.72f),
+                                start = Offset(ex - nx * halfSpan, ey - ny * halfSpan),
+                                end = Offset(ex + nx * halfSpan, ey + ny * halfSpan),
+                                strokeWidth = 1.6f,
+                                pathEffect = dashed
+                            )
+                            // Garis penghubung arah gradien
+                            drawLine(BearColors.TextPrimary.copy(alpha = 0.45f), Offset(sx, sy), Offset(ex, ey), strokeWidth = 1.4f)
+                            // Handle start (isi terang = area efek 100%)
+                            drawCircle(BearColors.Background, radius = 9.5f, center = Offset(sx, sy))
+                            drawCircle(BearColors.PrimaryCyan, radius = 6.5f, center = Offset(sx, sy))
+                            // Handle tengah (geser seluruh gradien)
+                            drawCircle(BearColors.Background, radius = 8f, center = Offset(mx, my))
+                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = Offset(mx, my), style = Stroke(2.2f))
+                            // Handle end (cincin kosong = batas 0%)
+                            drawCircle(BearColors.Background, radius = 9f, center = Offset(ex, ey))
+                            drawCircle(BearColors.TextSecondary, radius = 9f, center = Offset(ex, ey), style = Stroke(2.0f))
                         }
                     }
                 }
@@ -1195,30 +1242,51 @@ fun EditorScreen(
                 }
             }
 
-            // Indikator Zoom Interaktif di Pojok Kanan Bawah (ketuk untuk siklus Fit 100% -> 200% -> 300%)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(10.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(BearColors.Background.copy(alpha = 0.80f))
-                    .clickable {
-                        val nextZoom = when {
-                            zoom < 1.5f -> 2f
-                            zoom < 2.5f -> 3f
-                            else -> 1f
+            // Tombol tampilkan kembali panel alat saat disembunyikan
+            if (toolsHidden) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BearColors.SurfaceElevated.copy(alpha = 0.92f))
+                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(8.dp))
+                        .clickable { toolsHidden = false }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(Icons.Outlined.KeyboardArrowUp, "Tampilkan Alat", tint = BearColors.PrimaryCyan, modifier = Modifier.size(16.dp))
+                    Text("Tampilkan Alat", color = BearColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            // Indikator Zoom Interaktif di Pojok Kanan Bawah (disembunyikan di tab Potong agar tidak membingungkan)
+            if (state.activeTab != EditorTab.CROP) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(BearColors.Background.copy(alpha = 0.80f))
+                        .clickable {
+                            val nextZoom = when {
+                                zoom < 1.5f -> 2f
+                                zoom < 2.5f -> 3f
+                                else -> 1f
+                            }
+                            zoom = nextZoom
+                            if (nextZoom == 1f) { panX = 0f; panY = 0f }
                         }
-                        zoom = nextZoom
-                        if (nextZoom == 1f) { panX = 0f; panY = 0f }
-                    }
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = if (showOriginal) "Sebelum" else "${(zoom * 100).toInt()}%",
-                    color = BearColors.PrimaryCyan,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = if (showOriginal) "Sebelum" else "${(zoom * 100).toInt()}%",
+                        color = BearColors.PrimaryCyan,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
 
             if (state.isSegmenting) Isolate {
@@ -1285,7 +1353,7 @@ fun EditorScreen(
                 EditorTab.TEXT
             )
         }
-        Column(
+        if (!toolsHidden) Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(0.38f)
@@ -1334,15 +1402,25 @@ fun EditorScreen(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
-                    if (viewModel.isTabModified(state.activeTab, state.activeEdit)) {
-                        Text(
-                            text = "Reset",
-                            color = BearColors.PrimaryCyan,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (viewModel.isTabModified(state.activeTab, state.activeEdit)) {
+                            Text(
+                                text = "Reset",
+                                color = BearColors.PrimaryCyan,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clickable { viewModel.resetActiveTab() }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        }
+                        Icon(
+                            Icons.Outlined.KeyboardArrowDown,
+                            "Sembunyikan Alat",
+                            tint = BearColors.TextSecondary,
                             modifier = Modifier
-                                .clickable { viewModel.resetActiveTab() }
-                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .size(20.dp)
+                                .clickable { toolsHidden = true }
                         )
                     }
                 }
@@ -2149,6 +2227,7 @@ fun EditorScreen(
                                 modifier = Modifier
                                     .clickable {
                                         viewModel.updateEdit { it.copy(crop = cropBeforeSnapshot) }
+                                        zoom = 1f; panX = 0f; panY = 0f
                                         viewModel.setTab(EditorTab.LIGHT)
                                     }
                                     .padding(horizontal = 6.dp, vertical = 6.dp)
@@ -2181,6 +2260,7 @@ fun EditorScreen(
                             Button(
                                 onClick = {
                                     cropBeforeSnapshot = edit.crop
+                                    zoom = 1f; panX = 0f; panY = 0f
                                     viewModel.setTab(EditorTab.LIGHT)
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
@@ -2191,7 +2271,20 @@ fun EditorScreen(
                                 Text("Terapkan", color = BearColors.Background, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
+                        val cropPctW = ((edit.crop.right - edit.crop.left) * 100f).roundToInt().coerceIn(5, 100)
+                        val cropPctH = ((edit.crop.bottom - edit.crop.top) * 100f).roundToInt().coerceIn(5, 100)
+                        Text(
+                            text = "Seret tepi, sudut, atau bagian dalam kotak · Area: $cropPctW% × $cropPctH%",
+                            color = BearColors.TextSecondary,
+                            fontSize = 10.sp
+                        )
                         PrecisionSlider("Putar (Luruskan)", edit.crop.rotationDeg, -45f..45f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(rotationDeg = v)) } }, unit = "°", decimals = 1)
+                        val cropChipColors = FilterChipDefaults.filterChipColors(
+                            containerColor = BearColors.SurfaceElevated,
+                            labelColor = BearColors.TextSecondary,
+                            selectedContainerColor = BearColors.CyanGlow,
+                            selectedLabelColor = BearColors.TextPrimary
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2202,62 +2295,34 @@ fun EditorScreen(
                             FilterChip(
                                 selected = false,
                                 onClick = { viewModel.rotateCrop90(-1) },
+                                colors = cropChipColors,
                                 leadingIcon = { Icon(Icons.Outlined.RotateLeft, null, tint = BearColors.TextPrimary, modifier = Modifier.size(14.dp)) },
                                 label = { Text("-90°", fontSize = 11.sp) }
                             )
                             FilterChip(
                                 selected = false,
                                 onClick = { viewModel.rotateCrop90(1) },
+                                colors = cropChipColors,
                                 leadingIcon = { Icon(Icons.Outlined.RotateRight, null, tint = BearColors.TextPrimary, modifier = Modifier.size(14.dp)) },
                                 label = { Text("+90°", fontSize = 11.sp) }
                             )
                             FilterChip(
                                 selected = edit.crop.flipHorizontal,
                                 onClick = { viewModel.toggleFlipHorizontal() },
+                                colors = cropChipColors,
                                 leadingIcon = { Icon(Icons.Outlined.SwapHoriz, null, tint = if (edit.crop.flipHorizontal) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
                                 label = { Text("Balik H", fontSize = 11.sp) }
                             )
                             FilterChip(
                                 selected = edit.crop.flipVertical,
                                 onClick = { viewModel.toggleFlipVertical() },
+                                colors = cropChipColors,
                                 leadingIcon = { Icon(Icons.Outlined.SwapVert, null, tint = if (edit.crop.flipVertical) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
                                 label = { Text("Balik V", fontSize = 11.sp) }
                             )
                         }
                         LrDivider()
-                        LrSectionLabel("Bingkai & Geometri")
-                        PrecisionSlider(
-                            "Zoom Potong",
-                            edit.crop.zoom,
-                            1f..5f,
-                            { v ->
-                                zoom = v
-                                viewModel.updateEdit { it.copy(crop = it.crop.copy(zoom = v)) }
-                            },
-                            defaultValue = 1f,
-                            unit = "×",
-                            decimals = 2
-                        )
-                        PrecisionSlider(
-                            "Geser Horizontal",
-                            edit.crop.panX * 100f,
-                            -100f..100f,
-                            { v ->
-                                panX = v / 100f
-                                viewModel.updateEdit { it.copy(crop = it.crop.copy(panX = v / 100f)) }
-                            },
-                            unit = "%"
-                        )
-                        PrecisionSlider(
-                            "Geser Vertikal",
-                            edit.crop.panY * 100f,
-                            -100f..100f,
-                            { v ->
-                                panY = -(v / 100f)
-                                viewModel.updateEdit { it.copy(crop = it.crop.copy(panY = v / 100f)) }
-                            },
-                            unit = "%"
-                        )
+                        LrSectionLabel("Perspektif & Geometri")
                         PrecisionSlider("Perspektif Vertikal", edit.crop.perspectiveVertical, -100f..100f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(perspectiveVertical = v)) } })
                         PrecisionSlider("Perspektif Horizontal", edit.crop.perspectiveHorizontal, -100f..100f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(perspectiveHorizontal = v)) } })
                         Row(
@@ -2400,7 +2465,9 @@ fun EditorScreen(
                             .clickable {
                                 if (tab == EditorTab.CROP && state.activeTab != EditorTab.CROP) {
                                     cropBeforeSnapshot = state.activeEdit.crop
+                                    zoom = 1f; panX = 0f; panY = 0f
                                 }
+                                toolsHidden = false
                                 viewModel.setTab(tab)
                             }
                             .padding(horizontal = 11.dp),
