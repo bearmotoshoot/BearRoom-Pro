@@ -180,6 +180,11 @@ fun EditorScreen(
     val state by viewModel.uiState.collectAsState()
     val renderer = remember { GlPhotoRenderer() }
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
+    androidx.compose.runtime.DisposableEffect(renderer) {
+        onDispose {
+            glViewRef?.queueEvent { renderer.release() }
+        }
+    }
 
     var zoom by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
