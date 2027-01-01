@@ -1,8 +1,6 @@
 name: Build BearRoom Pro APK
 
 on:
-  push:
-    branches: [ "main" ]
   workflow_dispatch:
 
 jobs:
@@ -22,11 +20,19 @@ jobs:
       - name: Terima Lisensi Android SDK
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Unduh Model AI Ringan (MI-GAN 28MB & YOLOv8n-Seg 13MB)
+      - name: Cache Model AI ONNX
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/models
+          key: onnx-models-migan-yolov8n-v1
+
+      - name: Unduh Model AI Ringan (jika belum ada di cache)
+        if: steps.cache-models.outputs.cache-hit != 'true'
         run: |
           mkdir -p app/src/main/assets/models
-          curl -fL --retry 3 -o app/src/main/assets/models/migan_pipeline_v2.onnx https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx
-          curl -fL --retry 3 -o app/src/main/assets/models/yolov8n-seg.onnx https://huggingface.co/unileon-robotics/YOLO8-ONNX/resolve/main/yolov8n-seg.onnx
+          curl -fL --retry 3 -o app/src/main/assets/models/migan_pipeline_v2.onnx https://huggingface.co
+          curl -fL --retry 3 -o app/src/main/assets/models/yolov8n-seg.onnx https://huggingface.co
           ls -lh app/src/main/assets/models
 
       - name: Setup Gradle & Build Release APK
