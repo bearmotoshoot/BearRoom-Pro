@@ -24,14 +24,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Segmentasi objek offline berbasis YOLOv8n-Seg ONNX (`assets/models/yolov8n-seg.onnx`, ~13 MB).
- * Mendukung decoding penuh prototype mask 32×160×160 + deteksi 80 kelas COCO (orang, motor, sepeda, mobil, dll),
- * Tap-to-Select berbasis instance mask nyata, serta Deteksi Pengganggu otomatis.
+ * Segmentasi objek offline hybrid:
+ * 1. BRIA RMBG-1.4 Quantized (`assets/models/rmbg-1.4.onnx`, ~44 MB, 1024x1024) untuk Subjek Utama & Latar Belakang presisi studio.
+ * 2. YOLOv8n-Seg ONNX (`assets/models/yolov8n-seg.onnx`, ~13 MB, 640x640) + Guided Filter untuk deteksi per kelas (Orang/Motor), Tap-to-Select, dan Deteksi Pengganggu.
  */
 class ObjectSegmenter(private val context: Context) {
 
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
+    private var rmbgSession: OrtSession? = null
+
     var activeBackend: String = "Segmentasi Heuristik Cerdas"
         private set
 
@@ -54,29 +56,83 @@ class ObjectSegmenter(private val context: Context) {
 
     companion object {
         private const val MODEL_ASSET_PATH = "models/yolov8n-seg.onnx"
+        private const val RMBG_ASSET_PATH = "models/rmbg-1.4.onnx"
         private const val INPUT_SIZE = 640
+        private const val RMBG_INPUT_SIZE = 1024
         private const val PROTO_SIZE = 160
         private val FOREGROUND_CLASSES = setOf(0, 1, 2, 3, 5, 7, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28)
     }
 
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         if (ortSession != null) return@withContext true
-        runCatching {
-            // Dibaca utuh dari assets agar tidak memakai salinan cache yang mungkin rusak
-            val model = context.assets.open(MODEL_ASSET_PATH).use { it.readBytes() }
-            val env = OrtEnvironment.getEnvironment()
-            fun options(xnnpack: Boolean) = OrtSession.SessionOptions().apply {
+        val exists = runCatching {
+            context.assets.open(MODEL_ASSET_PATH).use { true }
+        }.getOrDefault(false)
+
+        if (!exists) {
+            fail("Model yolov8n-seg.onnx tidak ditemukan")
+            return@withContext false
+        }
+
+        val cachedModel = File(context.filesDir, "yolov8n-seg.onnx")
+        if (!cachedModel.exists() || cachedModel.length() < 1024L * 1024L) {
+            runCatching {
+                context.assets.open(MODEL_ASSET_PATH).use { inp ->
+                    cachedModel.outputStream().use { out -> inp.copyTo(out) }
+                }
+            }.onFailure {
+                fail("Gagal menyalin model YOLO", it)
+                return@withContext false
+            }
+        }
+
+        return@withContext runCatching {
+            val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+            val opts = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
-                if (xnnpack) addXnnpack(mapOf("intra_op_num_threads" to "4"))
+                runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
             }
-            ortEnv = env
-            ortSession = runCatching { env.createSession(model, options(true)) }
-                .getOrElse { env.createSession(model, options(false)) }
+            ortSession = env.createSession(cachedModel.absolutePath, opts)
             activeBackend = "YOLOv8n-Seg AI Offline"
             true
         }.getOrElse {
-            fail("Model gagal dimuat", it)
+            fail("Model YOLO gagal dimuat", it)
+            false
+        }
+    }
+
+    /** Memuat model RMBG-1.4 (44 MB) secara lazy saat Subjek/Latar dipilih agar startup ringan. */
+    private suspend fun initializeRmbg(): Boolean = withContext(Dispatchers.IO) {
+        if (rmbgSession != null) return@withContext true
+        val exists = runCatching {
+            context.assets.open(RMBG_ASSET_PATH).use { true }
+        }.getOrDefault(false)
+        if (!exists) return@withContext false
+
+        val cachedRmbg = File(context.filesDir, "rmbg-1.4.onnx")
+        if (!cachedRmbg.exists() || cachedRmbg.length() < 10L * 1024L * 1024L) {
+            runCatching {
+                context.assets.open(RMBG_ASSET_PATH).use { inp ->
+                    cachedRmbg.outputStream().use { out -> inp.copyTo(out) }
+                }
+            }.onFailure {
+                android.util.Log.e("ObjectSegmenter", "Gagal menyalin model RMBG-1.4", it)
+                return@withContext false
+            }
+        }
+
+        return@withContext runCatching {
+            val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+            val opts = OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(4)
+                runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
+            }
+            rmbgSession = env.createSession(cachedRmbg.absolutePath, opts)
+            true
+        }.getOrElse {
+            android.util.Log.e("ObjectSegmenter", "Model RMBG-1.4 gagal dimuat", it)
             false
         }
     }
@@ -93,8 +149,6 @@ class ObjectSegmenter(private val context: Context) {
 
     /**
      * Menghasilkan bitmap mask ARGB (alpha 0..255) berukuran sama dengan [source].
-     * Jika mode Online aktif & Gemini API Key tersedia, gunakan `gemini-3.5-flash-lite` (rotasi 11 key)
-     * lalu disempurnakan dengan segmentasi YOLOv8n-Seg / foreground-edge di perangkat.
      */
     suspend fun segmentObject(
         source: Bitmap,
@@ -105,6 +159,20 @@ class ObjectSegmenter(private val context: Context) {
         geminiKeys: List<IndexedApiKey> = emptyList()
     ): Bitmap = withContext(Dispatchers.Default) {
         lastError = null
+
+        // Gunakan BRIA RMBG-1.4 (1024x1024) secara prioritas untuk Subjek Utama & Latar Belakang (termasuk Blur Lensa)
+        if (!useOnline && (type == DetectedObjectType.FULL_SUBJECT || type == DetectedObjectType.BACKGROUND)) {
+            if (initializeRmbg()) {
+                val rmbgMask = runCatching {
+                    runRmbgInference(source, invert = (type == DetectedObjectType.BACKGROUND))
+                }.getOrNull()
+                if (rmbgMask != null) {
+                    activeBackend = "RMBG-1.4 Studio AI Offline"
+                    return@withContext rmbgMask
+                }
+            }
+        }
+
         if (useOnline && geminiKeys.isNotEmpty() && CloudAiClient.isNetworkConnected(context)) {
             val query = when (type) {
                 DetectedObjectType.FULL_SUBJECT -> "main foreground subject (person, vehicle, animal, or primary focal object)"
@@ -146,6 +214,76 @@ class ObjectSegmenter(private val context: Context) {
             fail("Inferensi YOLO gagal", it)
             emptyMask(source)
         }
+    }
+
+    /** Inference BRIA RMBG-1.4 Quantized (1024x1024) untuk potongan tepi objek tingkat studio. */
+    private fun runRmbgInference(source: Bitmap, invert: Boolean): Bitmap {
+        val env = ortEnv!!
+        val session = rmbgSession!!
+
+        val scaled = Bitmap.createScaledBitmap(source, RMBG_INPUT_SIZE, RMBG_INPUT_SIZE, true)
+        val plane = RMBG_INPUT_SIZE * RMBG_INPUT_SIZE
+        val pixels = IntArray(plane)
+        scaled.getPixels(pixels, 0, RMBG_INPUT_SIZE, 0, 0, RMBG_INPUT_SIZE, RMBG_INPUT_SIZE)
+        if (scaled !== source) scaled.recycle()
+
+        // Normalisasi RMBG-1.4: (pixel / 255.0 - 0.5) / 1.0 -> rentang [-0.5 .. 0.5]
+        val data = FloatArray(3 * plane)
+        for (i in 0 until plane) {
+            val c = pixels[i]
+            data[i] = (Color.red(c) / 255.0f) - 0.5f
+            data[plane + i] = (Color.green(c) / 255.0f) - 0.5f
+            data[2 * plane + i] = (Color.blue(c) / 255.0f) - 0.5f
+        }
+
+        val shape = longArrayOf(1, 3, RMBG_INPUT_SIZE.toLong(), RMBG_INPUT_SIZE.toLong())
+        var rawMask: FloatArray? = null
+
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { tensor ->
+            session.run(mapOf(session.inputNames.first() to tensor)).use { result ->
+                val outVal = result[0].value
+                @Suppress("UNCHECKED_CAST")
+                when (outVal) {
+                    is Array<*> -> {
+                        val batch0 = outVal.firstOrNull() as? Array<*>
+                        val ch0 = batch0?.firstOrNull() as? Array<FloatArray>
+                        if (ch0 != null && ch0.size >= RMBG_INPUT_SIZE) {
+                            val flat = FloatArray(plane)
+                            for (y in 0 until RMBG_INPUT_SIZE) {
+                                System.arraycopy(ch0[y], 0, flat, y * RMBG_INPUT_SIZE, RMBG_INPUT_SIZE)
+                            }
+                            rawMask = flat
+                        }
+                    }
+                    is FloatArray -> {
+                        if (outVal.size >= plane) rawMask = outVal
+                    }
+                }
+            }
+        }
+
+        val maskFloats = checkNotNull(rawMask) { "Output RMBG-1.4 tidak dikenali" }
+        var minVal = Float.MAX_VALUE
+        var maxVal = -Float.MAX_VALUE
+        for (i in 0 until plane) {
+            val v = maskFloats[i]
+            if (v < minVal) minVal = v
+            if (v > maxVal) maxVal = v
+        }
+        val denom = (maxVal - minVal).coerceAtLeast(1e-5f)
+
+        val alphaPixels = IntArray(plane)
+        for (i in 0 until plane) {
+            val norm = ((maskFloats[i] - minVal) / denom).coerceIn(0f, 1f)
+            val a = ((if (invert) 1f - norm else norm) * 255f).roundToInt().coerceIn(0, 255)
+            alphaPixels[i] = Color.argb(a, 255, 255, 255)
+        }
+
+        val mask1024 = Bitmap.createBitmap(alphaPixels, RMBG_INPUT_SIZE, RMBG_INPUT_SIZE, Bitmap.Config.ARGB_8888)
+        if (source.width == RMBG_INPUT_SIZE && source.height == RMBG_INPUT_SIZE) return mask1024
+        val finalMask = Bitmap.createScaledBitmap(mask1024, source.width, source.height, true)
+        mask1024.recycle()
+        return finalMask
     }
 
     /**
@@ -403,7 +541,6 @@ class ObjectSegmenter(private val context: Context) {
         }
 
         if (chosen.isEmpty()) {
-            // Benda di luar 80 kelas COCO: ketukan tetap memakai seleksi berdasarkan kemiripan warna
             if (type == DetectedObjectType.TAP_SELECT) {
                 activeBackend = "Seleksi Warna Offline"
                 return generateFloodMask(source, tapX, tapY)
@@ -458,7 +595,6 @@ class ObjectSegmenter(private val context: Context) {
         val toProto = pw.toFloat() / INPUT_SIZE
         val prob = FloatArray(pw * ph)
         for (d in chosen) {
-            // Margin 2 piksel proto agar tepi objek tidak terpotong lurus oleh kotak deteksi
             val x1 = ((d.x1 * toProto).toInt() - 2).coerceIn(0, pw - 1)
             val y1 = ((d.y1 * toProto).toInt() - 2).coerceIn(0, ph - 1)
             val x2 = ((d.x2 * toProto).toInt() + 2).coerceIn(0, pw - 1)
@@ -473,7 +609,6 @@ class ObjectSegmenter(private val context: Context) {
             }
         }
 
-        // Bekerja pada sisi terpanjang maks. 1024 px agar hemat RAM
         val workScale = min(1f, 1024f / max(source.width, source.height))
         val w = (source.width * workScale).roundToInt().coerceAtLeast(1)
         val h = (source.height * workScale).roundToInt().coerceAtLeast(1)
@@ -513,11 +648,6 @@ class ObjectSegmenter(private val context: Context) {
         return full
     }
 
-    /**
-     * Guided filter: tepi masker ditarik mengikuti garis tepi foto. Panduannya gabungan
-     * luminans dan saturasi, supaya motor berwarna tetap terpisah dari aspal abu-abu.
-     * Hanya area transisi yang diubah; bagian dalam dan latar tetap seperti semula.
-     */
     private fun refineEdges(source: Bitmap, mask: FloatArray, w: Int, h: Int): FloatArray {
         val scaled = Bitmap.createScaledBitmap(source, w, h, true)
         val px = IntArray(w * h)
@@ -547,13 +677,11 @@ class ObjectSegmenter(private val context: Context) {
             if (meanP[i] <= 0.02f || meanP[i] >= 0.98f) mask[i]
             else {
                 val q = (meanA[i] * guide[i] + meanB[i]).coerceIn(0f, 1f)
-                // Pertegas hasil agar bayangan tipis tidak tersisa sebagai kabut
                 ((q - 0.15f) / 0.7f).coerceIn(0f, 1f)
             }
         }
     }
 
-    /** Rata-rata jendela (2r+1)x(2r+1) dengan running sum, horizontal lalu vertikal. */
     private fun boxMean(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
         val size = 2 * r + 1
         val tmp = FloatArray(w * h)
@@ -578,7 +706,6 @@ class ObjectSegmenter(private val context: Context) {
         return out
     }
 
-    /** Blur satu arah (dipakai dua kali: horizontal lalu vertikal). */
     private fun boxBlur(
         src: IntArray, dst: IntArray, lineCount: Int, len: Int, lineStride: Int, step: Int, r: Int
     ) {
@@ -620,7 +747,6 @@ class ObjectSegmenter(private val context: Context) {
         val w = source.width
         val h = source.height
         val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        // Edge-aware flood-fill region growing dari titik ketukan
         val px = IntArray(w * h)
         source.getPixels(px, 0, w, 0, 0, w, h)
         val tx = (tapX * w).toInt().coerceIn(0, w - 1)
@@ -666,6 +792,8 @@ class ObjectSegmenter(private val context: Context) {
         0.2126f * Color.red(color) + 0.7152f * Color.green(color) + 0.0722f * Color.blue(color)
 
     fun close() {
+        rmbgSession?.close()
+        rmbgSession = null
         ortSession?.close()
         ortSession = null
         ortEnv?.close()
