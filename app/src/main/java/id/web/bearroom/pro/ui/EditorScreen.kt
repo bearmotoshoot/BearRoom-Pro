@@ -16,6 +16,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -178,6 +182,10 @@ fun EditorScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var confirmResetAll by remember { mutableStateOf(false) }
     var cropBeforeSnapshot by remember { mutableStateOf(state.activeEdit.crop) }
+    var cropBeforeEditState by remember { mutableStateOf<id.web.bearroom.pro.data.EditState?>(null) }
+    var curveBeforeSnapshot by remember { mutableStateOf<id.web.bearroom.pro.data.EditState?>(null) }
+    var cropLastTapMs by remember { mutableStateOf(0L) }
+    var cropLastTapPos by remember { mutableStateOf(Offset.Unspecified) }
     var lastBlurMode by remember { mutableStateOf(LensBlurMode.AUTO_SUBJECT) }
     var toolsHidden by remember { mutableStateOf(false) }
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
@@ -264,9 +272,9 @@ fun EditorScreen(
     ) {
         renderer.editState = state.activeEdit
         renderer.applyCropPreview = state.activeTab != EditorTab.CROP
-        renderer.zoom = if (state.activeTab == EditorTab.CROP) 1f else zoom
-        renderer.panX = if (state.activeTab == EditorTab.CROP) 0f else panX
-        renderer.panY = if (state.activeTab == EditorTab.CROP) 0f else panY
+        renderer.zoom = zoom
+        renderer.panX = panX
+        renderer.panY = panY
         renderer.showOriginal = showOriginal
         renderer.splitCompare = state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP
         renderer.splitPos = splitPos
@@ -728,118 +736,237 @@ fun EditorScreen(
                 }
             }
 
-            // Overlay Interaktif Bingkai Potong / Transform Perspektif 4 Sudut (akurat pada batas foto)
+            // Overlay Interaktif Bingkai Potong / Transform Perspektif 4 Sudut + Pinch-to-Zoom & Pan Halus
             if (state.activeTab == EditorTab.CROP) Isolate {
                 val crop = state.activeEdit.crop
+                val curCrop by rememberUpdatedState(crop)
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(crop.useQuadTransform, crop.aspectRatio) {
-                            if (crop.useQuadTransform) {
-                                detectDragGestures(
-                                    onDragStart = { start ->
-                                        val rect = curPhotoRect
-                                        val px = rect.toNormX(start.x)
-                                        val py = rect.toNormY(start.y)
-                                        val q = state.activeEdit.crop.quad
-                                        val pts = listOf(
-                                            Offset(q.tlX, q.tlY),
-                                            Offset(q.trX, q.trY),
-                                            Offset(q.brX, q.brY),
-                                            Offset(q.blX, q.blY)
+                            val hitPx = 28.dp.toPx()
+                            val slopPx = viewConfiguration.touchSlop
+                            val doubleTapDistPx = 40.dp.toPx()
+
+                            fun clampCropPan(nextZoom: Float, nextPanX: Float, nextPanY: Float): Pair<Float, Float> {
+                                if (nextZoom <= 1.01f) return 0f to 0f
+                                val rect = curPhotoRect
+                                val vw = size.width.toFloat().coerceAtLeast(1f)
+                                val vh = size.height.toFloat().coerceAtLeast(1f)
+                                val baseFitX = (rect.width / zoom.coerceAtLeast(0.01f)) / vw
+                                val baseFitY = (rect.height / zoom.coerceAtLeast(0.01f)) / vh
+                                val maxPx = (baseFitX * nextZoom - 0.35f).coerceAtLeast(0f)
+                                val maxPy = (baseFitY * nextZoom - 0.35f).coerceAtLeast(0f)
+                                return nextPanX.coerceIn(-maxPx, maxPx) to nextPanY.coerceIn(-maxPy, maxPy)
+                            }
+
+                            awaitEachGesture {
+                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = firstDown.position
+                                val downTime = System.currentTimeMillis()
+                                val rect0 = curPhotoRect
+                                val c0 = curCrop
+
+                                // Hit-test sudut/tepi dalam piksel layar agar presisi di level zoom berapa pun
+                                var initialQuadCorner = -1
+                                var initialCropMask = 0
+                                if (c0.useQuadTransform) {
+                                    val q = c0.quad
+                                    val pts = listOf(
+                                        Offset(rect0.toScreenX(q.tlX), rect0.toScreenY(q.tlY)),
+                                        Offset(rect0.toScreenX(q.trX), rect0.toScreenY(q.trY)),
+                                        Offset(rect0.toScreenX(q.brX), rect0.toScreenY(q.brY)),
+                                        Offset(rect0.toScreenX(q.blX), rect0.toScreenY(q.blY))
+                                    )
+                                    var bestDist = hitPx * 1.15f
+                                    pts.forEachIndexed { idx, p ->
+                                        val d = kotlin.math.hypot((p.x - downPos.x).toDouble(), (p.y - downPos.y).toDouble()).toFloat()
+                                        if (d < bestDist) { bestDist = d; initialQuadCorner = idx }
+                                    }
+                                    activeQuadCorner = initialQuadCorner
+                                } else {
+                                    val l = rect0.toScreenX(c0.left)
+                                    val t = rect0.toScreenY(c0.top)
+                                    val r = rect0.toScreenX(c0.right)
+                                    val b = rect0.toScreenY(c0.bottom)
+                                    val inVertSpan = downPos.y in (t - hitPx)..(b + hitPx)
+                                    val inHorizSpan = downPos.x in (l - hitPx)..(r + hitPx)
+                                    var mask = 0
+                                    if (inVertSpan && kotlin.math.abs(downPos.x - l) <= hitPx) mask = mask or 1
+                                    if (inHorizSpan && kotlin.math.abs(downPos.y - t) <= hitPx) mask = mask or 2
+                                    if (inVertSpan && kotlin.math.abs(downPos.x - r) <= hitPx) mask = mask or 4
+                                    if (inHorizSpan && kotlin.math.abs(downPos.y - b) <= hitPx) mask = mask or 8
+                                    // Hindari konflik kiri+kanan atau atas+bawah saat kotak sangat kecil
+                                    if ((mask and 5) == 5) {
+                                        mask = if (kotlin.math.abs(downPos.x - l) <= kotlin.math.abs(downPos.x - r)) mask and 4.inv() else mask and 1.inv()
+                                    }
+                                    if ((mask and 10) == 10) {
+                                        mask = if (kotlin.math.abs(downPos.y - t) <= kotlin.math.abs(downPos.y - b)) mask and 8.inv() else mask and 2.inv()
+                                    }
+                                    if (mask == 0) mask = 16 // Bagian dalam: pan jika zoomed, atau geser kotak saat 1×
+                                    initialCropMask = mask
+                                    cropDragMode = mask
+                                }
+
+                                var pinchActive = false
+                                var moved = false
+                                var lastPos = downPos
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressedChanges = event.changes.filter { it.pressed }
+                                    if (pressedChanges.isEmpty()) break
+
+                                    if (pressedChanges.size >= 2) {
+                                        // 2 jari: pinch-to-zoom & pan foto secara mulus, batalkan drag tepi
+                                        pinchActive = true
+                                        moved = true
+                                        cropDragMode = -1
+                                        activeQuadCorner = -1
+                                        val gestureZoom = event.calculateZoom()
+                                        val gesturePan = event.calculatePan()
+                                        val nextZoom = (zoom * gestureZoom).coerceIn(1f, 6f)
+                                        val vw = size.width.toFloat().coerceAtLeast(1f)
+                                        val vh = size.height.toFloat().coerceAtLeast(1f)
+                                        val (clampedX, clampedY) = clampCropPan(
+                                            nextZoom,
+                                            panX + (gesturePan.x / vw) * 2f,
+                                            panY - (gesturePan.y / vh) * 2f
                                         )
-                                        var best = -1
-                                        var bestDist = 0.14f
-                                        pts.forEachIndexed { idx, p ->
-                                            val d = kotlin.math.hypot((p.x - px).toDouble(), (p.y - py).toDouble()).toFloat()
-                                            if (d < bestDist) { bestDist = d; best = idx }
-                                        }
-                                        activeQuadCorner = best
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        if (activeQuadCorner < 0) return@detectDragGestures
-                                        val rect = curPhotoRect
-                                        val nx = rect.toNormX(change.position.x)
-                                        val ny = rect.toNormY(change.position.y)
-                                        viewModel.updateEdit { e ->
-                                            val q = e.crop.quad
-                                            val nextQ = when (activeQuadCorner) {
-                                                0 -> q.copy(tlX = nx, tlY = ny)
-                                                1 -> q.copy(trX = nx, trY = ny)
-                                                2 -> q.copy(brX = nx, brY = ny)
-                                                else -> q.copy(blX = nx, blY = ny)
+                                        zoom = nextZoom
+                                        panX = clampedX
+                                        panY = clampedY
+                                        event.changes.forEach { it.consume() }
+                                        continue
+                                    }
+
+                                    if (pinchActive) {
+                                        // Tunggu jari tersisa dilepas agar tidak langsung meloncat menggeser tepi
+                                        pressedChanges.forEach { it.consume() }
+                                        continue
+                                    }
+
+                                    val ch = pressedChanges.first()
+                                    val dragDelta = ch.position - lastPos
+                                    lastPos = ch.position
+                                    if (!moved) {
+                                        val dist = kotlin.math.hypot((ch.position.x - downPos.x).toDouble(), (ch.position.y - downPos.y).toDouble()).toFloat()
+                                        if (dist > slopPx) moved = true else continue
+                                    }
+                                    ch.consume()
+                                    val rect = curPhotoRect
+                                    val cLatest = curCrop
+                                    if (cLatest.useQuadTransform) {
+                                        if (initialQuadCorner >= 0) {
+                                            val nx = rect.toNormX(ch.position.x)
+                                            val ny = rect.toNormY(ch.position.y)
+                                            viewModel.updateEdit { e ->
+                                                val q = e.crop.quad
+                                                val nextQ = when (initialQuadCorner) {
+                                                    0 -> q.copy(tlX = nx, tlY = ny)
+                                                    1 -> q.copy(trX = nx, trY = ny)
+                                                    2 -> q.copy(brX = nx, brY = ny)
+                                                    else -> q.copy(blX = nx, blY = ny)
+                                                }
+                                                e.copy(crop = e.crop.copy(quad = nextQ))
                                             }
-                                            e.copy(crop = e.crop.copy(quad = nextQ))
+                                        } else if (zoom > 1.03f) {
+                                            val vw = size.width.toFloat().coerceAtLeast(1f)
+                                            val vh = size.height.toFloat().coerceAtLeast(1f)
+                                            val (clampedX, clampedY) = clampCropPan(
+                                                zoom,
+                                                panX + (dragDelta.x / vw) * 2f,
+                                                panY - (dragDelta.y / vh) * 2f
+                                            )
+                                            panX = clampedX
+                                            panY = clampedY
                                         }
-                                    },
-                                    onDragEnd = { activeQuadCorner = -1 },
-                                    onDragCancel = { activeQuadCorner = -1 }
-                                )
-                            } else {
-                                detectDragGestures(
-                                    onDragStart = { start ->
-                                        val rect = curPhotoRect
-                                        val px = rect.toNormX(start.x)
-                                        val py = rect.toNormY(start.y)
-                                        val cur = state.activeEdit.crop
-                                        val edge = 0.10f
-                                        var mask = 0
-                                        if (kotlin.math.abs(px - cur.left) < edge) mask = mask or 1
-                                        if (kotlin.math.abs(py - cur.top) < edge) mask = mask or 2
-                                        if (kotlin.math.abs(px - cur.right) < edge) mask = mask or 4
-                                        if (kotlin.math.abs(py - cur.bottom) < edge) mask = mask or 8
-                                        if (mask == 0) mask = 16
-                                        cropDragMode = mask
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        change.consume()
-                                        val rect = curPhotoRect
-                                        val dx = dragAmount.x / rect.width.coerceAtLeast(1f)
-                                        val dy = dragAmount.y / rect.height.coerceAtLeast(1f)
-                                        val mode = cropDragMode
-                                        if (mode <= 0) return@detectDragGestures
-                                        viewModel.updateEdit {
-                                            val c = it.crop
-                                            var l = c.left; var t = c.top; var r = c.right; var b = c.bottom
-                                            if (mode == 16) {
-                                                val w = r - l; val h = b - t
-                                                l = (l + dx).coerceIn(0f, 1f - w)
-                                                t = (t + dy).coerceIn(0f, 1f - h)
-                                                r = l + w; b = t + h
-                                            } else {
-                                                if ((mode and 1) != 0) l = (l + dx).coerceIn(0f, r - 0.15f)
-                                                if ((mode and 4) != 0) r = (r + dx).coerceIn(l + 0.15f, 1f)
-                                                if ((mode and 2) != 0) t = (t + dy).coerceIn(0f, b - 0.15f)
-                                                if ((mode and 8) != 0) b = (b + dy).coerceIn(t + 0.15f, 1f)
-                                                val lockedRatio = c.aspectRatio.ratio
-                                                if (lockedRatio != null) {
-                                                    val imgAspect = (rect.width / rect.height.coerceAtLeast(1f)).coerceAtLeast(0.1f)
-                                                    val normRatio = lockedRatio / imgAspect
-                                                    if ((mode and 5) != 0) {
-                                                        val w = (r - l).coerceAtLeast(0.15f)
-                                                        val targetH = (w / normRatio).coerceIn(0.15f, 1f)
-                                                        if ((mode and 2) != 0) t = (b - targetH).coerceIn(0f, b - 0.15f)
-                                                        else b = (t + targetH).coerceIn(t + 0.15f, 1f)
-                                                        val finalH = b - t
-                                                        val finalW = (finalH * normRatio).coerceIn(0.15f, 1f)
-                                                        if ((mode and 1) != 0) l = (r - finalW).coerceIn(0f, r - 0.15f)
-                                                        else r = (l + finalW).coerceIn(l + 0.15f, 1f)
-                                                    } else {
-                                                        val h = (b - t).coerceAtLeast(0.15f)
-                                                        val targetW = (h * normRatio).coerceIn(0.15f, 1f)
-                                                        val cx = (l + r) * 0.5f
-                                                        l = (cx - targetW * 0.5f).coerceIn(0f, 1f - targetW)
-                                                        r = l + targetW
+                                    } else {
+                                        if (initialCropMask == 16 && zoom > 1.04f) {
+                                            // Saat diperbesar, seret bagian dalam kotak untuk menggeser (pan) foto
+                                            val vw = size.width.toFloat().coerceAtLeast(1f)
+                                            val vh = size.height.toFloat().coerceAtLeast(1f)
+                                            val (clampedX, clampedY) = clampCropPan(
+                                                zoom,
+                                                panX + (dragDelta.x / vw) * 2f,
+                                                panY - (dragDelta.y / vh) * 2f
+                                            )
+                                            panX = clampedX
+                                            panY = clampedY
+                                        } else {
+                                            val dx = dragDelta.x / rect.width.coerceAtLeast(1f)
+                                            val dy = dragDelta.y / rect.height.coerceAtLeast(1f)
+                                            val mode = initialCropMask
+                                            viewModel.updateEdit {
+                                                val c = it.crop
+                                                var l = c.left; var t = c.top; var r = c.right; var b = c.bottom
+                                                if (mode == 16) {
+                                                    val w = r - l; val h = b - t
+                                                    l = (l + dx).coerceIn(0f, 1f - w)
+                                                    t = (t + dy).coerceIn(0f, 1f - h)
+                                                    r = l + w; b = t + h
+                                                } else {
+                                                    if ((mode and 1) != 0) l = (l + dx).coerceIn(0f, r - 0.15f)
+                                                    if ((mode and 4) != 0) r = (r + dx).coerceIn(l + 0.15f, 1f)
+                                                    if ((mode and 2) != 0) t = (t + dy).coerceIn(0f, b - 0.15f)
+                                                    if ((mode and 8) != 0) b = (b + dy).coerceIn(t + 0.15f, 1f)
+                                                    val lockedRatio = c.aspectRatio.ratio
+                                                    if (lockedRatio != null) {
+                                                        val imgAspect = (rect.width / rect.height.coerceAtLeast(1f)).coerceAtLeast(0.1f)
+                                                        val normRatio = lockedRatio / imgAspect
+                                                        if ((mode and 5) != 0) {
+                                                            val w = (r - l).coerceAtLeast(0.15f)
+                                                            val targetH = (w / normRatio).coerceIn(0.15f, 1f)
+                                                            if ((mode and 2) != 0) t = (b - targetH).coerceIn(0f, b - 0.15f)
+                                                            else b = (t + targetH).coerceIn(t + 0.15f, 1f)
+                                                            val finalH = b - t
+                                                            val finalW = (finalH * normRatio).coerceIn(0.15f, 1f)
+                                                            if ((mode and 1) != 0) l = (r - finalW).coerceIn(0f, r - 0.15f)
+                                                            else r = (l + finalW).coerceIn(l + 0.15f, 1f)
+                                                        } else {
+                                                            val h = (b - t).coerceAtLeast(0.15f)
+                                                            val targetW = (h * normRatio).coerceIn(0.15f, 1f)
+                                                            val cx = (l + r) * 0.5f
+                                                            l = (cx - targetW * 0.5f).coerceIn(0f, 1f - targetW)
+                                                            r = l + targetW
+                                                        }
                                                     }
                                                 }
+                                                it.copy(crop = c.copy(left = l, top = t, right = r, bottom = b))
                                             }
-                                            it.copy(crop = c.copy(left = l, top = t, right = r, bottom = b))
                                         }
-                                    },
-                                    onDragEnd = { cropDragMode = -1 },
-                                    onDragCancel = { cropDragMode = -1 }
-                                )
+                                    }
+                                }
+
+                                // Double-tap di dalam tab Potong untuk zoom cepat 100% ↔ 220%
+                                if (!moved && !pinchActive && (initialCropMask == 16 || initialQuadCorner < 0)) {
+                                    val isDoubleTap = (downTime - cropLastTapMs) < 320L &&
+                                        cropLastTapPos != Offset.Unspecified &&
+                                        kotlin.math.hypot((downPos.x - cropLastTapPos.x).toDouble(), (downPos.y - cropLastTapPos.y).toDouble()) < doubleTapDistPx
+                                    if (isDoubleTap) {
+                                        if (zoom > 1.15f) {
+                                            zoom = 1f; panX = 0f; panY = 0f
+                                        } else {
+                                            val targetZoom = 2.2f
+                                            val vw = size.width.toFloat().coerceAtLeast(1f)
+                                            val vh = size.height.toFloat().coerceAtLeast(1f)
+                                            val relX = (downPos.x / vw - 0.5f) * 2f
+                                            val relY = (0.5f - downPos.y / vh) * 2f
+                                            val (cx, cy) = clampCropPan(targetZoom, -relX * 0.65f, -relY * 0.65f)
+                                            zoom = targetZoom
+                                            panX = cx
+                                            panY = cy
+                                        }
+                                        cropLastTapMs = 0L
+                                        cropLastTapPos = Offset.Unspecified
+                                    } else {
+                                        cropLastTapMs = downTime
+                                        cropLastTapPos = downPos
+                                    }
+                                }
+
+                                activeQuadCorner = -1
+                                cropDragMode = -1
                             }
                         }
                 ) {
@@ -873,18 +1000,28 @@ fun EditorScreen(
                         drawRect(scrim, Offset(0f, b), Size(size.width, (size.height - b).coerceAtLeast(0f)))
                         drawRect(scrim, Offset(0f, t), Size(l.coerceAtLeast(0f), ch))
                         drawRect(scrim, Offset(r, t), Size((size.width - r).coerceAtLeast(0f), ch))
-                        drawRect(BearColors.PrimaryCyan, Offset(l, t), Size(cw, ch), style = Stroke(2f))
+                        drawRect(BearColors.PrimaryCyan.copy(alpha = 0.9f), Offset(l, t), Size(cw, ch), style = Stroke(1.8f))
                         for (i in 1..2) {
                             val gx = l + cw * (i / 3f)
                             val gy = t + ch * (i / 3f)
-                            drawLine(Color.White.copy(alpha = 0.35f), Offset(gx, t), Offset(gx, b), 1f)
-                            drawLine(Color.White.copy(alpha = 0.35f), Offset(l, gy), Offset(r, gy), 1f)
+                            drawLine(Color.White.copy(alpha = 0.32f), Offset(gx, t), Offset(gx, b), 1f)
+                            drawLine(Color.White.copy(alpha = 0.32f), Offset(l, gy), Offset(r, gy), 1f)
                         }
-                        // Sudut pegangan aktif ala Lightroom
-                        listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)).forEach { corner ->
-                            drawCircle(BearColors.Background, radius = 8f, center = corner)
-                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = corner, style = Stroke(2.5f))
-                        }
+                        // Siku sudut putih tebal khas Lightroom agar jelas di atas area foto terang/gelap
+                        val arm = kotlin.math.min(24.dp.toPx(), kotlin.math.min(cw, ch) * 0.25f)
+                        val sw = 3.2.dp.toPx()
+                        // Kiri atas
+                        drawLine(BearColors.TextPrimary, Offset(l, t), Offset(l + arm, t), strokeWidth = sw)
+                        drawLine(BearColors.TextPrimary, Offset(l, t), Offset(l, t + arm), strokeWidth = sw)
+                        // Kanan atas
+                        drawLine(BearColors.TextPrimary, Offset(r, t), Offset(r - arm, t), strokeWidth = sw)
+                        drawLine(BearColors.TextPrimary, Offset(r, t), Offset(r, t + arm), strokeWidth = sw)
+                        // Kiri bawah
+                        drawLine(BearColors.TextPrimary, Offset(l, b), Offset(l + arm, b), strokeWidth = sw)
+                        drawLine(BearColors.TextPrimary, Offset(l, b), Offset(l, b - arm), strokeWidth = sw)
+                        // Kanan bawah
+                        drawLine(BearColors.TextPrimary, Offset(r, b), Offset(r - arm, b), strokeWidth = sw)
+                        drawLine(BearColors.TextPrimary, Offset(r, b), Offset(r, b - arm), strokeWidth = sw)
                     }
                 }
             }
@@ -973,18 +1110,24 @@ fun EditorScreen(
                                 detectDragGestures(
                                     onDragStart = { start ->
                                         val rect = curPhotoRect
-                                        val px = rect.toNormX(start.x)
-                                        val py = rect.toNormY(start.y)
+                                        val hitPx = 28.dp.toPx()
                                         val cur = state.activeEdit.masks.getOrNull(activeMaskIdx)
                                         maskDragTarget = when (cur?.type) {
                                             MaskType.RADIAL -> {
-                                                val dCenter = kotlin.math.hypot((px - cur.centerX).toDouble(), (py - cur.centerY).toDouble()).toFloat()
-                                                if (dCenter < kotlin.math.min(cur.radiusX, cur.radiusY) * 0.45f) 0 else 1
+                                                val cx = rect.toScreenX(cur.centerX)
+                                                val cy = rect.toScreenY(cur.centerY)
+                                                val dCenter = kotlin.math.hypot((start.x - cx).toDouble(), (start.y - cy).toDouble()).toFloat()
+                                                val radPx = kotlin.math.min(cur.radiusX * rect.width, cur.radiusY * rect.height) * 0.45f
+                                                if (dCenter < kotlin.math.max(hitPx, radPx)) 0 else 1
                                             }
                                             MaskType.LINEAR -> {
-                                                val dStart = kotlin.math.hypot((px - cur.startX).toDouble(), (py - cur.startY).toDouble()).toFloat()
-                                                val dEnd = kotlin.math.hypot((px - cur.endX).toDouble(), (py - cur.endY).toDouble()).toFloat()
-                                                if (dStart < 0.08f) 0 else if (dEnd < 0.08f) 1 else 2
+                                                val sx = rect.toScreenX(cur.startX)
+                                                val sy = rect.toScreenY(cur.startY)
+                                                val ex = rect.toScreenX(cur.endX)
+                                                val ey = rect.toScreenY(cur.endY)
+                                                val dStart = kotlin.math.hypot((start.x - sx).toDouble(), (start.y - sy).toDouble()).toFloat()
+                                                val dEnd = kotlin.math.hypot((start.x - ex).toDouble(), (start.y - ey).toDouble()).toFloat()
+                                                if (dStart <= hitPx) 0 else if (dEnd <= hitPx) 1 else 2
                                             }
                                             else -> -1
                                         }
@@ -1242,34 +1385,18 @@ fun EditorScreen(
                 }
             }
 
-            // Tombol tampilkan kembali panel alat saat disembunyikan
-            if (toolsHidden) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BearColors.SurfaceElevated.copy(alpha = 0.92f))
-                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(8.dp))
-                        .clickable { toolsHidden = false }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(Icons.Outlined.KeyboardArrowUp, "Tampilkan Alat", tint = BearColors.PrimaryCyan, modifier = Modifier.size(16.dp))
-                    Text("Tampilkan Alat", color = BearColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-
-            // Indikator Zoom Interaktif di Pojok Kanan Bawah (disembunyikan di tab Potong agar tidak membingungkan)
-            if (state.activeTab != EditorTab.CROP) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(BearColors.Background.copy(alpha = 0.80f))
-                        .clickable {
+            // Indikator Zoom Interaktif di Pojok Kanan Bawah (aktif juga di tab Potong untuk reset 100%)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(BearColors.Background.copy(alpha = 0.80f))
+                    .border(0.6.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                    .clickable {
+                        if (state.activeTab == EditorTab.CROP) {
+                            zoom = 1f; panX = 0f; panY = 0f
+                        } else {
                             val nextZoom = when {
                                 zoom < 1.5f -> 2f
                                 zoom < 2.5f -> 3f
@@ -1278,15 +1405,15 @@ fun EditorScreen(
                             zoom = nextZoom
                             if (nextZoom == 1f) { panX = 0f; panY = 0f }
                         }
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        text = if (showOriginal) "Sebelum" else "${(zoom * 100).toInt()}%",
-                        color = BearColors.PrimaryCyan,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = if (showOriginal) "Sebelum" else if (state.activeTab == EditorTab.CROP && zoom > 1.05f) "${(zoom * 100).toInt()}% · Fit" else "${(zoom * 100).toInt()}%",
+                    color = BearColors.PrimaryCyan,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
             }
 
             if (state.isSegmenting) Isolate {
@@ -1473,7 +1600,15 @@ fun EditorScreen(
                         } else {
                             ToneCurveView(
                                 toneCurve = edit.toneCurve,
-                                onChange = { tc -> viewModel.updateEdit(true) { it.copy(toneCurve = tc) } }
+                                rHistogram = hist.first,
+                                gHistogram = hist.second,
+                                bHistogram = hist.third,
+                                onChange = { tc -> viewModel.updateEdit(false) { it.copy(toneCurve = tc) } },
+                                onGestureStart = { curveBeforeSnapshot = state.activeEdit },
+                                onGestureEnd = { lbl ->
+                                    curveBeforeSnapshot?.let { viewModel.commitHistorySnapshot(it, lbl) }
+                                    curveBeforeSnapshot = null
+                                }
                             )
                         }
                     }
@@ -2259,7 +2394,9 @@ fun EditorScreen(
                             }
                             Button(
                                 onClick = {
+                                    cropBeforeEditState?.let { viewModel.commitHistorySnapshot(it, "Potong & Luruskan") }
                                     cropBeforeSnapshot = edit.crop
+                                    cropBeforeEditState = null
                                     zoom = 1f; panX = 0f; panY = 0f
                                     viewModel.setTab(EditorTab.LIGHT)
                                 },
@@ -2274,7 +2411,7 @@ fun EditorScreen(
                         val cropPctW = ((edit.crop.right - edit.crop.left) * 100f).roundToInt().coerceIn(5, 100)
                         val cropPctH = ((edit.crop.bottom - edit.crop.top) * 100f).roundToInt().coerceIn(5, 100)
                         Text(
-                            text = "Seret tepi, sudut, atau bagian dalam kotak · Area: $cropPctW% × $cropPctH%",
+                            text = "Cubit untuk zoom · Seret tepi/sudut untuk potong · Area: $cropPctW% × $cropPctH%",
                             color = BearColors.TextSecondary,
                             fontSize = 10.sp
                         )
@@ -2434,78 +2571,90 @@ fun EditorScreen(
                     }
                 }
             }
+        }
 
-            // Bilah Tab Utama autentik Adobe Lightroom Mobile (hitam netral #111111 + garis aksen biru 2dp di atas tab aktif)
-            LrDivider()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(BearColors.Background)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                lrTabOrder.forEach { tab ->
-                    val selected = state.activeTab == tab
-                    val modified = viewModel.isTabModified(tab, state.activeEdit)
-                    val icon = when (tab) {
-                        EditorTab.PRESETS -> Icons.Outlined.Style
-                        EditorTab.CROP -> Icons.Outlined.Crop
-                        EditorTab.LIGHT -> Icons.Outlined.WbSunny
-                        EditorTab.COLOR -> Icons.Outlined.Palette
-                        EditorTab.EFFECTS -> Icons.Outlined.Tune
-                        EditorTab.DETAIL -> Icons.Outlined.Details
-                        EditorTab.MASKING -> Icons.Outlined.Gradient
-                        EditorTab.LENS_BLUR -> Icons.Outlined.BlurOn
-                        EditorTab.HEAL -> Icons.Outlined.AutoFixHigh
-                        EditorTab.TEXT -> Icons.Outlined.TextFields
-                    }
-                    Column(
-                        modifier = Modifier
-                            .clickable {
-                                if (tab == EditorTab.CROP && state.activeTab != EditorTab.CROP) {
+        // Bilah Tab Utama selalu terlihat di bawah; ketuk tab yang sedang aktif untuk minimize/buka drawer di atasnya
+        LrDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(BearColors.Background)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            lrTabOrder.forEach { tab ->
+                val selected = state.activeTab == tab
+                val modified = viewModel.isTabModified(tab, state.activeEdit)
+                val icon = when (tab) {
+                    EditorTab.PRESETS -> Icons.Outlined.Style
+                    EditorTab.CROP -> Icons.Outlined.Crop
+                    EditorTab.LIGHT -> Icons.Outlined.WbSunny
+                    EditorTab.COLOR -> Icons.Outlined.Palette
+                    EditorTab.EFFECTS -> Icons.Outlined.Tune
+                    EditorTab.DETAIL -> Icons.Outlined.Details
+                    EditorTab.MASKING -> Icons.Outlined.Gradient
+                    EditorTab.LENS_BLUR -> Icons.Outlined.BlurOn
+                    EditorTab.HEAL -> Icons.Outlined.AutoFixHigh
+                    EditorTab.TEXT -> Icons.Outlined.TextFields
+                }
+                Column(
+                    modifier = Modifier
+                        .clickable {
+                            if (state.activeTab == tab) {
+                                // Ketuk tab aktif lagi -> minimize / tampilkan kembali panel alat di atasnya
+                                toolsHidden = !toolsHidden
+                            } else {
+                                if (tab == EditorTab.CROP) {
                                     cropBeforeSnapshot = state.activeEdit.crop
+                                    cropBeforeEditState = state.activeEdit
                                     zoom = 1f; panX = 0f; panY = 0f
                                 }
                                 toolsHidden = false
                                 viewModel.setTab(tab)
                             }
-                            .padding(horizontal = 11.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(26.dp)
-                                .height(2.dp)
-                                .background(if (selected) BearColors.PrimaryCyan else Color.Transparent)
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Box(contentAlignment = Alignment.TopEnd) {
-                            Icon(
-                                icon,
-                                tab.label,
-                                modifier = Modifier.size(19.dp),
-                                tint = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary
-                            )
-                            if (modified && !selected) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.dp)
-                                        .clip(RoundedCornerShape(100.dp))
-                                        .background(BearColors.PrimaryCyan)
-                                )
-                            }
                         }
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = tab.label,
-                            color = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                            fontSize = 10.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1
+                        .padding(horizontal = 11.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(26.dp)
+                            .height(2.dp)
+                            .background(
+                                when {
+                                    selected && !toolsHidden -> BearColors.PrimaryCyan
+                                    selected && toolsHidden -> BearColors.TextSecondary.copy(alpha = 0.65f)
+                                    else -> Color.Transparent
+                                }
+                            )
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Icon(
+                            icon,
+                            tab.label,
+                            modifier = Modifier.size(19.dp),
+                            tint = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary
                         )
-                        Spacer(Modifier.height(6.dp))
+                        if (modified && !selected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(RoundedCornerShape(100.dp))
+                                    .background(BearColors.PrimaryCyan)
+                            )
+                        }
                     }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = tab.label,
+                        color = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.height(6.dp))
                 }
             }
         }

@@ -954,6 +954,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         scheduleAutoSave()
     }
 
+    /** Simpan satu entri undo/riwayat bersih setelah gesture selesai (mis. drag kurva atau terapkan crop). */
+    fun commitHistorySnapshot(before: EditState, label: String) {
+        _uiState.update { state ->
+            val photo = state.activePhoto ?: return@update state
+            if (before == photo.editState) return@update state
+            val entry = HistoryEntry(label = label, state = photo.editState)
+            val updatedPhoto = photo.copy(
+                undoStack = (photo.undoStack + before).takeLast(40),
+                redoStack = emptyList(),
+                historyEntries = (photo.historyEntries + entry).takeLast(30)
+            )
+            state.copy(photos = state.photos.toMutableList().apply { set(state.activeIndex, updatedPhoto) })
+        }
+        scheduleAutoSave()
+    }
+
     fun setShowHistoryDialog(show: Boolean) {
         _uiState.update { it.copy(showHistoryDialog = show) }
     }
