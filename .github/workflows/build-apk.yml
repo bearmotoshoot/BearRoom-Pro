@@ -35,7 +35,13 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Compile APK Release (Minified & R8 Shrink)
-        run: gradle assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleRelease --stacktrace 2>&1 | tee build.log || {
+            grep -E -A3 '^e: |What went wrong' build.log | head -9 |
+              while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          }
 
       - name: Upload Hasil APK Release
         uses: actions/upload-artifact@v4
