@@ -35,6 +35,7 @@ data class HslChannel(
 
 @Serializable
 data class ColorMixerState(
+    val isBlackAndWhite: Boolean = false,
     val red: HslChannel = HslChannel(),
     val orange: HslChannel = HslChannel(),
     val yellow: HslChannel = HslChannel(),
@@ -71,6 +72,7 @@ data class ColorGradingState(
     val shadows: ColorWheel = ColorWheel(),
     val midtones: ColorWheel = ColorWheel(),
     val highlights: ColorWheel = ColorWheel(),
+    val global: ColorWheel = ColorWheel(),
     val blending: Float = 50f,  // 0..100
     val balance: Float = 0f     // -100..100
 )
@@ -119,7 +121,8 @@ enum class MaskType { BRUSH, LINEAR, RADIAL, OBJECT, LUMA_RANGE, COLOR_RANGE }
 @Serializable
 enum class MaskOperation(val label: String, val symbol: String) {
     ADD("Tambahkan", "+"),
-    SUBTRACT("Kecualikan", "-")
+    SUBTRACT("Kecualikan", "-"),
+    INTERSECT("Irisan", "∩")
 }
 
 @Serializable

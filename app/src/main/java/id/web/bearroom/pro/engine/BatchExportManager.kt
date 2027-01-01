@@ -211,18 +211,25 @@ object BatchExportManager {
             crop = job.editState.crop.copy(
                 quarterTurns = 0,
                 flipHorizontal = false,
-                flipVertical = false
+                flipVertical = false,
+                useQuadTransform = false
             )
         )
 
-        val maskAtlas = if (job.photoId.isNotBlank()) {
+        val maskAtlasRaw = if (job.photoId.isNotBlank()) {
             val f = File(context.filesDir, "mask_cache/${job.photoId}_atlas.png")
             if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
         } else null
-        val subjectMask = if (job.photoId.isNotBlank()) {
+        val maskAtlas = maskAtlasRaw?.let {
+            applyQuarterTurnsAndFlip(it, job.editState.crop.quarterTurns, job.editState.crop.flipHorizontal, job.editState.crop.flipVertical)
+        }
+        val subjectMaskRaw = if (job.photoId.isNotBlank()) {
             val f = File(context.filesDir, "mask_cache/${job.photoId}_subj.png")
             if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
         } else null
+        val subjectMask = subjectMaskRaw?.let {
+            applyQuarterTurnsAndFlip(it, job.editState.crop.quarterTurns, job.editState.crop.flipHorizontal, job.editState.crop.flipVertical)
+        }
 
         // Render via headless EGL Pbuffer tiled pipeline (2048x2048 + 32px overlap)
         val renderedRaw = renderTiledOffscreen(workingSource, tileState, cubeLut, lutStrength, maskAtlas, subjectMask)
@@ -341,6 +348,14 @@ object BatchExportManager {
         val cols = ceil(w.toFloat() / TILE_SIZE).toInt()
         val rows = ceil(h.toFloat() / TILE_SIZE).toInt()
 
+        val cCrop = state.crop
+        val hasCrop = cCrop.left > 0.001f || cCrop.top > 0.001f || cCrop.right < 0.999f || cCrop.bottom < 0.999f
+        val cl = if (hasCrop) cCrop.left.coerceIn(0f, 0.95f) else 0f
+        val ct = if (hasCrop) cCrop.top.coerceIn(0f, 0.95f) else 0f
+        val cw = if (hasCrop) (cCrop.right.coerceIn(cl + 0.05f, 1f) - cl) else 1f
+        val ch = if (hasCrop) (cCrop.bottom.coerceIn(ct + 0.05f, 1f) - ct) else 1f
+        val multiTile = cols > 1 || rows > 1
+
         for (r in 0 until rows) {
             for (c in 0 until cols) {
                 val coreX0 = c * TILE_SIZE
@@ -355,12 +370,46 @@ object BatchExportManager {
                 val padW = padX1 - padX0
                 val padH = padY1 - padY0
 
+                val tileU = padX0.toFloat() / w.coerceAtLeast(1)
+                val tileV = padY0.toFloat() / h.coerceAtLeast(1)
+                val tileWFrac = (padW.toFloat() / w.coerceAtLeast(1)).coerceAtLeast(0.001f)
+                val tileHFrac = (padH.toFloat() / h.coerceAtLeast(1)).coerceAtLeast(0.001f)
+                val tileCropBounds = floatArrayOf(
+                    (cl - tileU) / tileWFrac,
+                    (ct - tileV) / tileHFrac,
+                    cw / tileWFrac,
+                    ch / tileHFrac
+                )
+
+                var subMaskAtlas: Bitmap? = null
+                var subSubjectMask: Bitmap? = null
+                if (multiTile) {
+                    maskAtlas?.let { ma ->
+                        val mx = (tileU * ma.width).toInt().coerceIn(0, ma.width - 1)
+                        val my = (tileV * ma.height).toInt().coerceIn(0, ma.height - 1)
+                        val mw = (tileWFrac * ma.width).toInt().coerceIn(1, ma.width - mx)
+                        val mh = (tileHFrac * ma.height).toInt().coerceIn(1, ma.height - my)
+                        subMaskAtlas = Bitmap.createBitmap(ma, mx, my, mw, mh)
+                        renderer.setMaskAtlasBitmap(subMaskAtlas)
+                    }
+                    subjectMask?.let { sm ->
+                        val sx = (tileU * sm.width).toInt().coerceIn(0, sm.width - 1)
+                        val sy = (tileV * sm.height).toInt().coerceIn(0, sm.height - 1)
+                        val sw = (tileWFrac * sm.width).toInt().coerceIn(1, sm.width - sx)
+                        val sh = (tileHFrac * sm.height).toInt().coerceIn(1, sm.height - sy)
+                        subSubjectMask = Bitmap.createBitmap(sm, sx, sy, sw, sh)
+                        renderer.setSubjectMaskBitmap(subSubjectMask)
+                    }
+                }
+
                 val sub = Bitmap.createBitmap(source, padX0, padY0, padW, padH)
                 renderer.setBitmap(sub, maxSide = 0)
                 renderer.onDrawFrame(null)
-                val pixels = renderer.renderTileToPixels(state, 0f, 0f, 1f, 1f, padW, padH)
+                val pixels = renderer.renderTileToPixels(state, 0f, 0f, 1f, 1f, padW, padH, tileCropBounds)
                 val tileBmp = Bitmap.createBitmap(pixels, padW, padH, Bitmap.Config.ARGB_8888)
                 sub.recycle()
+                subMaskAtlas?.recycle()
+                subSubjectMask?.recycle()
 
                 val srcLeft = coreX0 - padX0
                 val srcTop = coreY0 - padY0

@@ -34,7 +34,24 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Siapkan Release Keystore (jika Secrets tersedia)
+        id: prepare_keystore
+        run: |
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > release-keystore.jks
+            echo "ANDROID_KEYSTORE_PATH=release-keystore.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_READY=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore berhasil didekode untuk signing."
+          else
+            echo "KEYSTORE_READY=false" >> "$GITHUB_OUTPUT"
+            echo "Info: Secrets ANDROID_KEYSTORE_BASE64 belum diisi; build akan memakai fallback debug sementara."
+          fi
+
       - name: Compile APK Release (Minified & R8 Shrink)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -o pipefail
           gradle assembleRelease --stacktrace -Pkotlin.compiler.execution.strategy=in-process 2>&1 | tee build.log || {
@@ -44,8 +61,21 @@ jobs:
             exit 1
           }
 
+      - name: Verifikasi Tanda Tangan APK Release
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          APK_FILE=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Verifying: $APK_FILE"
+          if [ -n "$APKSIGNER" ] && [ -n "$APK_FILE" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
+          fi
+
+      - name: Hapus File Keystore Sementara
+        if: always()
+        run: rm -f release-keystore.jks
+
       - name: Upload Hasil APK Release
         uses: actions/upload-artifact@v4
         with:
-          name: BearRoom-Pro-Release
+          name: BearRoom-Pro-Release-v1.0.2
           path: app/build/outputs/apk/release/*.apk

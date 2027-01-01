@@ -52,6 +52,7 @@ fun PrecisionSlider(
     range: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: (() -> Unit)? = null,
+    onValueChangeStart: (() -> Unit)? = null,
     defaultValue: Float = 0f,
     unit: String = "",
     decimals: Int = 0,
@@ -61,6 +62,7 @@ fun PrecisionSlider(
     val currentValue by rememberUpdatedState(value.coerceIn(range.start, range.endInclusive))
     val onChange by rememberUpdatedState(onValueChange)
     val onFinish by rememberUpdatedState(onValueChangeFinished)
+    val onStart by rememberUpdatedState(onValueChangeStart)
 
     val span = (range.endInclusive - range.start).coerceAtLeast(0.01f)
     val step = remember(range, decimals, tapStep) {
@@ -90,6 +92,7 @@ fun PrecisionSlider(
         ) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
+        onStart?.invoke()
         onChange(rounded)
         onFinish?.invoke()
     }
@@ -114,6 +117,7 @@ fun PrecisionSlider(
                 modifier = Modifier.pointerInput(defaultValue) {
                     detectTapGestures(onDoubleTap = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onStart?.invoke()
                         onChange(defaultValue)
                         onFinish?.invoke()
                     })
@@ -148,6 +152,7 @@ fun PrecisionSlider(
                         .pointerInput(defaultValue) {
                             detectTapGestures(onDoubleTap = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onStart?.invoke()
                                 onChange(defaultValue)
                                 onFinish?.invoke()
                             })
@@ -178,6 +183,7 @@ fun PrecisionSlider(
                     detectTapGestures(
                         onDoubleTap = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onStart?.invoke()
                             onChange(defaultValue)
                             onFinish?.invoke()
                         },
@@ -198,6 +204,7 @@ fun PrecisionSlider(
                     detectHorizontalDragGestures(
                         onDragStart = { _ ->
                             dragFraction = ((currentValue - range.start) / span).coerceIn(0f, 1f)
+                            onStart?.invoke()
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()

@@ -13,6 +13,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -110,6 +111,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -126,6 +128,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -141,6 +144,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import id.web.bearroom.pro.data.AiEngineMode
 import id.web.bearroom.pro.data.AspectRatioOption
 import id.web.bearroom.pro.data.ColorCalibrationState
@@ -184,6 +189,18 @@ fun EditorScreen(
     var cropBeforeSnapshot by remember { mutableStateOf(state.activeEdit.crop) }
     var cropBeforeEditState by remember { mutableStateOf<id.web.bearroom.pro.data.EditState?>(null) }
     var curveBeforeSnapshot by remember { mutableStateOf<id.web.bearroom.pro.data.EditState?>(null) }
+    var sliderHistorySnapshot by remember { mutableStateOf<id.web.bearroom.pro.data.EditState?>(null) }
+    var curvePickLuma by remember { mutableFloatStateOf(-1f) }
+    var curvePickStartY by remember { mutableFloatStateOf(0f) }
+    var curvePickBaseOut by remember { mutableFloatStateOf(0f) }
+    var curvePickBefore by remember { mutableStateOf<id.web.bearroom.pro.data.EditState?>(null) }
+    val startHistory: () -> Unit = {
+        if (sliderHistorySnapshot == null) sliderHistorySnapshot = state.activeEdit
+    }
+    val commitHistory: (String) -> Unit = { lbl ->
+        sliderHistorySnapshot?.let { viewModel.commitHistorySnapshot(it, lbl) }
+        sliderHistorySnapshot = null
+    }
     var cropLastTapMs by remember { mutableStateOf(0L) }
     var cropLastTapPos by remember { mutableStateOf(Offset.Unspecified) }
     var lastBlurMode by remember { mutableStateOf(LensBlurMode.AUTO_SUBJECT) }
@@ -436,16 +453,16 @@ fun EditorScreen(
                 .weight(if (toolsHidden) 1f else 0.60f)
                 .background(BearColors.Background)
                 .onSizeChanged { canvasSize = it }
-                .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode, state.tapSelectActive) {
-                    if (state.activeTab == EditorTab.CROP || state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode || state.tapSelectActive) return@pointerInput
+                .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode, state.curvePickMode, state.tapSelectActive) {
+                    if (state.activeTab == EditorTab.CROP || state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode || state.curvePickMode || state.tapSelectActive) return@pointerInput
                     detectTransformGestures { _, pan, gestureZoom, _ ->
                         zoom = (zoom * gestureZoom).coerceIn(1f, 10f)
                         panX += (pan.x / size.width) * 2f
                         panY -= (pan.y / size.height) * 2f
                     }
                 }
-                .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode) {
-                    if (state.activeTab == EditorTab.CROP || state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode) return@pointerInput
+                .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode, state.curvePickMode) {
+                    if (state.activeTab == EditorTab.CROP || state.activeTab == EditorTab.HEAL || state.wbPickMode || state.targetColorPickMode || state.curvePickMode) return@pointerInput
                     detectTapGestures(
                         onDoubleTap = {
                             if (zoom > 1.2f) {
@@ -485,6 +502,7 @@ fun EditorScreen(
                             else -> FontFamily.SansSerif
                         }
                         val isActive = state.activeTab == EditorTab.TEXT && state.activeTextLayerId == layer.id
+                        var textBoxSize by remember(layer.id) { mutableStateOf(IntSize.Zero) }
                         Text(
                             text = layer.text,
                             style = TextStyle(
@@ -496,9 +514,10 @@ fun EditorScreen(
                             ),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
+                                .onSizeChanged { textBoxSize = it }
                                 .graphicsLayer {
-                                    translationX = photoRect.toScreenX(layer.x) - 60f
-                                    translationY = photoRect.toScreenY(layer.y) - 18f
+                                    translationX = photoRect.toScreenX(layer.x) - textBoxSize.width * 0.5f
+                                    translationY = photoRect.toScreenY(layer.y) - textBoxSize.height * 0.5f
                                     rotationZ = layer.rotationDeg
                                 }
                                 .then(
@@ -581,8 +600,61 @@ fun EditorScreen(
                 }
             }
 
+            // Overlay Targeted Curve Picker (sentuh area foto & geser atas/bawah untuk tarik kurva nada)
+            if (state.curvePickMode && state.activeTab == EditorTab.LIGHT && state.lightSubTab == 1) Isolate {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(state.currentBitmap) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    val r = curPhotoRect
+                                    val nx = r.toNormX(start.x)
+                                    val ny = r.toNormY(start.y)
+                                    val luma = viewModel.sampleToneCurveLumaAt(nx, ny)
+                                    val lut = ToneCurveMath.sampleChannelLut(state.activeEdit.toneCurve.master)
+                                    val baseOut = lut[(luma * 255f).roundToInt().coerceIn(0, 255)]
+                                    curvePickLuma = luma
+                                    curvePickStartY = start.y
+                                    curvePickBaseOut = baseOut
+                                    curvePickBefore = state.activeEdit
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    if (curvePickLuma >= 0f) {
+                                        val deltaY = (curvePickStartY - change.position.y) / size.height.coerceAtLeast(1).toFloat() * 0.9f
+                                        viewModel.adjustToneCurveAtLuma(curvePickLuma, (curvePickBaseOut + deltaY).coerceIn(0f, 1f))
+                                    }
+                                },
+                                onDragEnd = {
+                                    curvePickBefore?.let { viewModel.commitHistorySnapshot(it, "Tarik Kurva dari Foto") }
+                                    curvePickBefore = null
+                                    curvePickLuma = -1f
+                                },
+                                onDragCancel = {
+                                    curvePickBefore = null
+                                    curvePickLuma = -1f
+                                }
+                            )
+                        }
+                ) {
+                    Text(
+                        text = "Sentuh foto & geser atas/bawah untuk ubah kurva · Ketuk Tarik Foto lagi untuk selesai",
+                        color = BearColors.Background,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 14.dp, start = 16.dp, end = 16.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BearColors.PrimaryCyan)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
             // Overlay Garis Geser Split Before/After (terkunci akurat ke area foto)
-            if (state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP && !state.wbPickMode && !state.targetColorPickMode) Isolate {
+            if (state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP && !state.wbPickMode && !state.targetColorPickMode && !state.curvePickMode) Isolate {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
@@ -600,55 +672,97 @@ fun EditorScreen(
                 }
             }
 
-            // Overlay Interaktif Hapus AI Auto-Generatif (Kuas ACTION_UP, Ketuk Objek & Clone Stamp)
+            // Overlay Interaktif Hapus AI Auto-Generatif (Pinch 2-jari Zoom + Kuas ACTION_UP, Ketuk Objek & Clone Stamp)
             if (state.activeTab == EditorTab.HEAL) Isolate {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(state.healMode, state.currentBitmap, state.eraseBrushSize, state.isInpainting, state.clonePickingSource, state.cloneSourceNx, state.cloneSourceNy) {
                             if (state.isInpainting) return@pointerInput
-                            if (state.healMode == HealMode.TAP_OBJECT) {
-                                detectTapGestures { offset ->
-                                    val r = curPhotoRect
-                                    viewModel.tapToRemoveObject(r.toNormX(offset.x), r.toNormY(offset.y))
-                                }
-                            } else if (state.healMode == HealMode.CLONE_STAMP && (state.clonePickingSource || state.cloneSourceNx < 0f)) {
-                                detectTapGestures { offset ->
-                                    val r = curPhotoRect
-                                    viewModel.setCloneSource(r.toNormX(offset.x), r.toNormY(offset.y))
-                                }
-                            } else if (state.healMode == HealMode.CLONE_STAMP) {
-                                detectDragGestures(
-                                    onDragStart = { start ->
-                                        val r = curPhotoRect
-                                        val dstNx = r.toNormX(start.x)
-                                        val dstNy = r.toNormY(start.y)
-                                        cloneOffsetDx = state.cloneSourceNx - dstNx
-                                        cloneOffsetDy = state.cloneSourceNy - dstNy
-                                        viewModel.pushCloneUndoSnapshot()
-                                        viewModel.applyCloneStampStroke(state.cloneSourceNx, state.cloneSourceNy, dstNx, dstNy)
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        val r = curPhotoRect
-                                        val dstNx = r.toNormX(change.position.x)
-                                        val dstNy = r.toNormY(change.position.y)
-                                        val srcNx = (dstNx + cloneOffsetDx).coerceIn(0f, 1f)
-                                        val srcNy = (dstNy + cloneOffsetDy).coerceIn(0f, 1f)
-                                        viewModel.applyCloneStampStroke(srcNx, srcNy, dstNx, dstNy)
+                            val slopPx = viewConfiguration.touchSlop
+                            awaitEachGesture {
+                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                firstDown.consume()
+                                val downPos = firstDown.position
+                                val r0 = curPhotoRect
+                                val isCloneSrcPick = state.healMode == HealMode.CLONE_STAMP && (state.clonePickingSource || state.cloneSourceNx < 0f)
+                                val isCloneDraw = state.healMode == HealMode.CLONE_STAMP && !isCloneSrcPick
+                                val isBrushDraw = state.healMode == HealMode.BRUSH
+                                val isTapObj = state.healMode == HealMode.TAP_OBJECT
+
+                                var pinchActive = false
+                                var dragStarted = false
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressedChanges = event.changes.filter { it.pressed }
+                                    if (pressedChanges.isEmpty()) {
+                                        event.changes.forEach { it.consume() }
+                                        break
                                     }
-                                )
-                            } else {
-                                detectDragGestures(
-                                    onDragStart = { start ->
+
+                                    if (pressedChanges.size >= 2) {
+                                        // 2 jari: zoom & pan foto di mode Hapus AI tanpa memicu coretan kuas
+                                        pinchActive = true
                                         activeBrushPoints.clear()
-                                        activeBrushPoints.add(start)
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        activeBrushPoints.add(change.position)
-                                    },
-                                    onDragEnd = {
+                                        val gestureZoom = event.calculateZoom()
+                                        val gesturePan = event.calculatePan()
+                                        zoom = (zoom * gestureZoom).coerceIn(1f, 8f)
+                                        if (zoom <= 1.02f) {
+                                            panX = 0f; panY = 0f
+                                        } else {
+                                            val vw = size.width.toFloat().coerceAtLeast(1f)
+                                            val vh = size.height.toFloat().coerceAtLeast(1f)
+                                            panX = (panX + (gesturePan.x / vw) * 2f).coerceIn(-2.5f, 2.5f)
+                                            panY = (panY - (gesturePan.y / vh) * 2f).coerceIn(-2.5f, 2.5f)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                        continue
+                                    }
+
+                                    if (pinchActive) {
+                                        pressedChanges.forEach { it.consume() }
+                                        continue
+                                    }
+
+                                    val ch = pressedChanges.first()
+                                    ch.consume()
+                                    val dist = kotlin.math.hypot((ch.position.x - downPos.x).toDouble(), (ch.position.y - downPos.y).toDouble()).toFloat()
+                                    if (!dragStarted && dist > slopPx) {
+                                        dragStarted = true
+                                        if (isBrushDraw) {
+                                            activeBrushPoints.clear()
+                                            activeBrushPoints.add(downPos)
+                                            activeBrushPoints.add(ch.position)
+                                        } else if (isCloneDraw) {
+                                            val dstNx = r0.toNormX(downPos.x)
+                                            val dstNy = r0.toNormY(downPos.y)
+                                            cloneOffsetDx = state.cloneSourceNx - dstNx
+                                            cloneOffsetDy = state.cloneSourceNy - dstNy
+                                            viewModel.pushCloneUndoSnapshot()
+                                            viewModel.applyCloneStampStroke(state.cloneSourceNx, state.cloneSourceNy, dstNx, dstNy)
+                                        }
+                                    } else if (dragStarted) {
+                                        if (isBrushDraw) {
+                                            activeBrushPoints.add(ch.position)
+                                        } else if (isCloneDraw) {
+                                            val r = curPhotoRect
+                                            val dstNx = r.toNormX(ch.position.x)
+                                            val dstNy = r.toNormY(ch.position.y)
+                                            val srcNx = (dstNx + cloneOffsetDx).coerceIn(0f, 1f)
+                                            val srcNy = (dstNy + cloneOffsetDy).coerceIn(0f, 1f)
+                                            viewModel.applyCloneStampStroke(srcNx, srcNy, dstNx, dstNy)
+                                        }
+                                    }
+                                }
+
+                                if (!pinchActive) {
+                                    if (isTapObj && !dragStarted) {
+                                        viewModel.tapToRemoveObject(r0.toNormX(downPos.x), r0.toNormY(downPos.y))
+                                    } else if (isCloneSrcPick && !dragStarted) {
+                                        viewModel.setCloneSource(r0.toNormX(downPos.x), r0.toNormY(downPos.y))
+                                    } else if (isBrushDraw && (dragStarted || activeBrushPoints.isEmpty())) {
+                                        if (activeBrushPoints.isEmpty()) activeBrushPoints.add(downPos)
                                         val bmp = state.currentBitmap
                                         val r = curPhotoRect
                                         if (bmp != null && activeBrushPoints.isNotEmpty() && r.width > 1f && r.height > 1f) {
@@ -676,14 +790,12 @@ fun EditorScreen(
                                                 mc.drawPath(path, paint)
                                             }
                                             activeBrushPoints.clear()
-                                            // Langsung otomatis jalankan inferensi AI (MI-GAN v2 / Cloudflare) saat jari diangkat
                                             viewModel.autoEraseWithMask(mask)
                                         } else {
                                             activeBrushPoints.clear()
                                         }
-                                    },
-                                    onDragCancel = { activeBrushPoints.clear() }
-                                )
+                                    }
+                                }
                             }
                         }
                 ) {
@@ -1589,20 +1701,22 @@ fun EditorScreen(
                         }
                         LrDivider()
                         if (state.lightSubTab == 0) {
-                            PrecisionSlider("Pencahayaan", edit.exposure, -5f..5f, { v -> viewModel.updateEdit { it.copy(exposure = v) } }, unit = " EV", decimals = 2, tapStep = 0.1f)
-                            PrecisionSlider("Kontras", edit.contrast, -100f..100f, { v -> viewModel.updateEdit { it.copy(contrast = v) } })
+                            PrecisionSlider("Pencahayaan", edit.exposure, -5f..5f, { v -> viewModel.updateEdit { it.copy(exposure = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Pencahayaan") }, unit = " EV", decimals = 2, tapStep = 0.1f)
+                            PrecisionSlider("Kontras", edit.contrast, -100f..100f, { v -> viewModel.updateEdit { it.copy(contrast = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Kontras") })
                             LrDivider()
-                            PrecisionSlider("Sorotan", edit.highlights, -100f..100f, { v -> viewModel.updateEdit { it.copy(highlights = v) } })
-                            PrecisionSlider("Bayangan", edit.shadows, -100f..100f, { v -> viewModel.updateEdit { it.copy(shadows = v) } })
+                            PrecisionSlider("Sorotan", edit.highlights, -100f..100f, { v -> viewModel.updateEdit { it.copy(highlights = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Sorotan") })
+                            PrecisionSlider("Bayangan", edit.shadows, -100f..100f, { v -> viewModel.updateEdit { it.copy(shadows = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Bayangan") })
                             LrDivider()
-                            PrecisionSlider("Putih", edit.whites, -100f..100f, { v -> viewModel.updateEdit { it.copy(whites = v) } })
-                            PrecisionSlider("Hitam", edit.blacks, -100f..100f, { v -> viewModel.updateEdit { it.copy(blacks = v) } })
+                            PrecisionSlider("Putih", edit.whites, -100f..100f, { v -> viewModel.updateEdit { it.copy(whites = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Putih") })
+                            PrecisionSlider("Hitam", edit.blacks, -100f..100f, { v -> viewModel.updateEdit { it.copy(blacks = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Hitam") })
                         } else {
                             ToneCurveView(
                                 toneCurve = edit.toneCurve,
                                 rHistogram = hist.first,
                                 gHistogram = hist.second,
                                 bHistogram = hist.third,
+                                isCurvePickActive = state.curvePickMode,
+                                onToggleCurvePick = { viewModel.toggleCurvePickMode() },
                                 onChange = { tc -> viewModel.updateEdit(false) { it.copy(toneCurve = tc) } },
                                 onGestureStart = { curveBeforeSnapshot = state.activeEdit },
                                 onGestureEnd = { lbl ->
@@ -1653,17 +1767,41 @@ fun EditorScreen(
                         LrDivider()
                         when (state.colorSubTab) {
                             0 -> {
-                                PrecisionSlider("Suhu (Temp)", edit.temp, -100f..100f, { v -> viewModel.updateEdit { it.copy(temp = v) } })
-                                PrecisionSlider("Corak (Tint)", edit.tint, -100f..100f, { v -> viewModel.updateEdit { it.copy(tint = v) } })
+                                PrecisionSlider("Suhu (Temp)", edit.temp, -100f..100f, { v -> viewModel.updateEdit { it.copy(temp = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Suhu Warna") })
+                                PrecisionSlider("Corak (Tint)", edit.tint, -100f..100f, { v -> viewModel.updateEdit { it.copy(tint = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Tint Warna") })
                                 LrDivider()
-                                PrecisionSlider("Getaran (Vibrance)", edit.vibrance, -100f..100f, { v -> viewModel.updateEdit { it.copy(vibrance = v) } })
-                                PrecisionSlider("Saturasi", edit.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(saturation = v) } })
+                                PrecisionSlider("Getaran (Vibrance)", edit.vibrance, -100f..100f, { v -> viewModel.updateEdit { it.copy(vibrance = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Vibrance") })
+                                PrecisionSlider("Saturasi", edit.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(saturation = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Saturasi") })
                             }
                             1 -> {
                                 val hslLabels = listOf("Merah", "Oranye", "Kuning", "Hijau", "Aqua", "Biru", "Ungu", "Magenta")
                                 val hslColors = listOf(Color(0xFFEF4444), Color(0xFFF97316), Color(0xFFEAB308), Color(0xFF22C55E), Color(0xFF06B6D4), Color(0xFF3B82F6), Color(0xFFA855F7), Color(0xFFEC4899))
                                 val selIdx = state.selectedHslIndex.coerceIn(0, 7)
                                 val selCh = edit.colorMixer.asArray()[selIdx]
+                                val isBw = edit.colorMixer.isBlackAndWhite
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isBw) "Mode B&W Mix (Hitam & Putih)" else "Campuran Warna (HSL)",
+                                        color = BearColors.TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                    Text(
+                                        text = if (isBw) "B&W: Aktif" else "Hitam & Putih",
+                                        color = if (isBw) BearColors.Background else BearColors.TextPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (isBw) BearColors.PrimaryCyan else BearColors.SurfaceElevated)
+                                            .border(0.8.dp, if (isBw) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                                            .clickable { viewModel.toggleBlackAndWhite() }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1687,68 +1825,130 @@ fun EditorScreen(
                                         )
                                     }
                                 }
-                                LrSectionLabel(hslLabels[selIdx])
-                                PrecisionSlider("Hue", selCh.hue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(hue = v))) } })
-                                PrecisionSlider("Saturasi", selCh.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(saturation = v))) } })
-                                PrecisionSlider("Luminans", selCh.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(luminance = v))) } })
+                                LrSectionLabel(if (isBw) "Luminans B&W · ${hslLabels[selIdx]}" else hslLabels[selIdx])
+                                if (!isBw) {
+                                    PrecisionSlider("Hue", selCh.hue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(hue = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Hue ${hslLabels[selIdx]}") })
+                                    PrecisionSlider("Saturasi", selCh.saturation, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(saturation = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Saturasi ${hslLabels[selIdx]}") })
+                                }
+                                PrecisionSlider("Luminans", selCh.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorMixer = it.colorMixer.updated(selIdx, selCh.copy(luminance = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Luminans ${hslLabels[selIdx]}") })
                             }
                             2 -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 2.dp),
-                                    horizontalArrangement = Arrangement.SpaceEvenly
-                                ) {
-                                    ColorWheelView("Bayangan", edit.colorGrading.shadows, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = w)) } })
-                                    ColorWheelView("Midtone", edit.colorGrading.midtones, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = w)) } })
-                                    ColorWheelView("Sorotan", edit.colorGrading.highlights, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = w)) } })
+                                LrSubTabRow(
+                                    tabs = listOf("Semua", "Bayangan", "Midtone", "Sorotan", "Global"),
+                                    selectedIndex = state.gradingSubTab,
+                                    onSelect = { viewModel.setGradingSubTab(it) }
+                                )
+                                LrDivider()
+                                when (state.gradingSubTab) {
+                                    0 -> {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                                .padding(vertical = 2.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            ColorWheelView("Bayangan", edit.colorGrading.shadows, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Bayangan") }, wheelSize = 78.dp)
+                                            ColorWheelView("Midtone", edit.colorGrading.midtones, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Midtone") }, wheelSize = 78.dp)
+                                            ColorWheelView("Sorotan", edit.colorGrading.highlights, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Sorotan") }, wheelSize = 78.dp)
+                                            ColorWheelView("Global", edit.colorGrading.global, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(global = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Global") }, wheelSize = 78.dp)
+                                        }
+                                        LrDivider()
+                                        PrecisionSlider("Blending", edit.colorGrading.blending, 0f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(blending = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Blending Grading") }, defaultValue = 50f)
+                                        PrecisionSlider("Balance", edit.colorGrading.balance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Balance Grading") })
+                                    }
+                                    1 -> {
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            ColorWheelView("Bayangan", edit.colorGrading.shadows, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Bayangan") }, wheelSize = 148.dp)
+                                        }
+                                        PrecisionSlider("Luminans Bayangan", edit.colorGrading.shadows.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = it.colorGrading.shadows.copy(luminance = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Luminans Bayangan") })
+                                        PrecisionSlider("Blending", edit.colorGrading.blending, 0f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(blending = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Blending Grading") }, defaultValue = 50f)
+                                        PrecisionSlider("Balance", edit.colorGrading.balance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Balance Grading") })
+                                    }
+                                    2 -> {
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            ColorWheelView("Midtone", edit.colorGrading.midtones, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Midtone") }, wheelSize = 148.dp)
+                                        }
+                                        PrecisionSlider("Luminans Midtone", edit.colorGrading.midtones.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = it.colorGrading.midtones.copy(luminance = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Luminans Midtone") })
+                                        PrecisionSlider("Blending", edit.colorGrading.blending, 0f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(blending = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Blending Grading") }, defaultValue = 50f)
+                                        PrecisionSlider("Balance", edit.colorGrading.balance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Balance Grading") })
+                                    }
+                                    3 -> {
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            ColorWheelView("Sorotan", edit.colorGrading.highlights, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Sorotan") }, wheelSize = 148.dp)
+                                        }
+                                        PrecisionSlider("Luminans Sorotan", edit.colorGrading.highlights.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = it.colorGrading.highlights.copy(luminance = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Luminans Sorotan") })
+                                        PrecisionSlider("Blending", edit.colorGrading.blending, 0f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(blending = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Blending Grading") }, defaultValue = 50f)
+                                        PrecisionSlider("Balance", edit.colorGrading.balance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Balance Grading") })
+                                    }
+                                    else -> {
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            ColorWheelView("Global", edit.colorGrading.global, { w -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(global = w)) } }, onWheelChangeStart = startHistory, onWheelChangeFinished = { commitHistory("Grading Global") }, wheelSize = 148.dp)
+                                        }
+                                        PrecisionSlider("Luminans Global", edit.colorGrading.global.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(global = it.colorGrading.global.copy(luminance = v))) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Luminans Global") })
+                                    }
                                 }
-                                LrDivider()
-                                PrecisionSlider("Lum Bayangan", edit.colorGrading.shadows.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(shadows = it.colorGrading.shadows.copy(luminance = v))) } })
-                                PrecisionSlider("Lum Midtone", edit.colorGrading.midtones.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(midtones = it.colorGrading.midtones.copy(luminance = v))) } })
-                                PrecisionSlider("Lum Sorotan", edit.colorGrading.highlights.luminance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(highlights = it.colorGrading.highlights.copy(luminance = v))) } })
-                                LrDivider()
-                                PrecisionSlider("Blending", edit.colorGrading.blending, 0f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(blending = v)) } }, defaultValue = 50f)
-                                PrecisionSlider("Balance", edit.colorGrading.balance, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorGrading = it.colorGrading.copy(balance = v)) } })
                             }
                             else -> {
                                 val cal = edit.colorCalibration
-                                PrecisionSlider("Bayangan Tint", cal.shadowTint, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(shadowTint = v)) } })
+                                PrecisionSlider("Bayangan Tint", cal.shadowTint, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(shadowTint = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Tint Bayangan") })
                                 LrDivider()
                                 LrSectionLabel("Primer Merah")
-                                PrecisionSlider("Hue", cal.redHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redHue = v)) } })
-                                PrecisionSlider("Saturasi", cal.redSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redSat = v)) } })
+                                PrecisionSlider("Hue", cal.redHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redHue = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Primer Merah") })
+                                PrecisionSlider("Saturasi", cal.redSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(redSat = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Saturasi Merah") })
                                 LrDivider()
                                 LrSectionLabel("Primer Hijau")
-                                PrecisionSlider("Hue", cal.greenHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenHue = v)) } })
-                                PrecisionSlider("Saturasi", cal.greenSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenSat = v)) } })
+                                PrecisionSlider("Hue", cal.greenHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenHue = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Primer Hijau") })
+                                PrecisionSlider("Saturasi", cal.greenSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(greenSat = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Saturasi Hijau") })
                                 LrDivider()
                                 LrSectionLabel("Primer Biru")
-                                PrecisionSlider("Hue", cal.blueHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueHue = v)) } })
-                                PrecisionSlider("Saturasi", cal.blueSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueSat = v)) } })
+                                PrecisionSlider("Hue", cal.blueHue, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueHue = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Primer Biru") })
+                                PrecisionSlider("Saturasi", cal.blueSat, -100f..100f, { v -> viewModel.updateEdit { it.copy(colorCalibration = it.colorCalibration.copy(blueSat = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Kalibrasi Saturasi Biru") })
                             }
                         }
                     }
                     EditorTab.EFFECTS -> Isolate {
-                        PrecisionSlider("Tekstur", edit.texture, -100f..100f, { v -> viewModel.updateEdit { it.copy(texture = v) } })
-                        PrecisionSlider("Kejernihan", edit.clarity, -100f..100f, { v -> viewModel.updateEdit { it.copy(clarity = v) } })
-                        PrecisionSlider("Hilangkan Kabut", edit.dehaze, -100f..100f, { v -> viewModel.updateEdit { it.copy(dehaze = v) } })
+                        PrecisionSlider("Tekstur", edit.texture, -100f..100f, { v -> viewModel.updateEdit { it.copy(texture = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Tekstur") })
+                        PrecisionSlider("Kejernihan", edit.clarity, -100f..100f, { v -> viewModel.updateEdit { it.copy(clarity = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Kejernihan") })
+                        PrecisionSlider("Hilangkan Kabut", edit.dehaze, -100f..100f, { v -> viewModel.updateEdit { it.copy(dehaze = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Hilangkan Kabut") })
                         LrDivider()
-                        PrecisionSlider("Vinyet", edit.vignetteAmount, -100f..100f, { v -> viewModel.updateEdit { it.copy(vignetteAmount = v) } })
-                        PrecisionSlider("Butiran Film", edit.grainAmount, 0f..100f, { v -> viewModel.updateEdit { it.copy(grainAmount = v) } })
+                        PrecisionSlider("Vinyet", edit.vignetteAmount, -100f..100f, { v -> viewModel.updateEdit { it.copy(vignetteAmount = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Vinyet") })
+                        PrecisionSlider("Butiran Film", edit.grainAmount, 0f..100f, { v -> viewModel.updateEdit { it.copy(grainAmount = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Butiran Film") })
                         LrDivider()
                         LrSectionLabel("Optik")
-                        PrecisionSlider("Distorsi Lensa", edit.lensDistortion, -100f..100f, { v -> viewModel.updateEdit { it.copy(lensDistortion = v) } })
+                        PrecisionSlider("Distorsi Lensa", edit.lensDistortion, -100f..100f, { v -> viewModel.updateEdit { it.copy(lensDistortion = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Distorsi Lensa") })
+                        PrecisionSlider("Vinyet Optik", edit.lensVignette, -100f..100f, { v -> viewModel.updateEdit { it.copy(lensVignette = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Vinyet Optik") })
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Hapus Aberasi Kromatik", color = BearColors.TextPrimary, fontSize = 12.sp)
+                            Switch(
+                                checked = edit.chromaticAberration,
+                                onCheckedChange = { checked ->
+                                    viewModel.updateEdit(true, "Aberasi Kromatik") { it.copy(chromaticAberration = checked) }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = BearColors.Background,
+                                    checkedTrackColor = BearColors.PrimaryCyan,
+                                    uncheckedThumbColor = BearColors.TextSecondary,
+                                    uncheckedTrackColor = BearColors.SurfaceElevated,
+                                    uncheckedBorderColor = BearColors.Border
+                                )
+                            )
+                        }
                     }
                     EditorTab.DETAIL -> Isolate {
                         LrSectionLabel("Penajaman")
-                        PrecisionSlider("Penajaman", edit.sharpenAmount, 0f..150f, { v -> viewModel.updateEdit { it.copy(sharpenAmount = v) } })
-                        PrecisionSlider("Radius", edit.sharpenRadius, 0.5f..3f, { v -> viewModel.updateEdit { it.copy(sharpenRadius = v) } }, defaultValue = 1f, decimals = 1)
-                        PrecisionSlider("Masking Tepi", edit.sharpenMasking, 0f..100f, { v -> viewModel.updateEdit { it.copy(sharpenMasking = v) } })
+                        PrecisionSlider("Penajaman", edit.sharpenAmount, 0f..150f, { v -> viewModel.updateEdit { it.copy(sharpenAmount = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Penajaman") })
+                        PrecisionSlider("Radius", edit.sharpenRadius, 0.5f..3f, { v -> viewModel.updateEdit { it.copy(sharpenRadius = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Radius Tajam") }, defaultValue = 1f, decimals = 1)
+                        PrecisionSlider("Detail", edit.sharpenDetail, 0f..100f, { v -> viewModel.updateEdit { it.copy(sharpenDetail = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Detail Tajam") }, defaultValue = 25f)
+                        PrecisionSlider("Masking Tepi", edit.sharpenMasking, 0f..100f, { v -> viewModel.updateEdit { it.copy(sharpenMasking = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Masking Tajam") })
                         LrDivider()
                         LrSectionLabel("Reduksi Noise")
-                        PrecisionSlider("Reduksi Noise", edit.noiseLuminance, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseLuminance = v) } })
-                        PrecisionSlider("Noise Warna", edit.noiseColor, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseColor = v) } })
+                        PrecisionSlider("Reduksi Noise", edit.noiseLuminance, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseLuminance = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Reduksi Noise") })
+                        PrecisionSlider("Noise Warna", edit.noiseColor, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseColor = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Noise Warna") })
                     }
                     EditorTab.MASKING -> Isolate {
                         Row(
@@ -1756,28 +1956,40 @@ fun EditorScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Button(
                                     onClick = { viewModel.openObjectDetection(MaskOperation.ADD) },
                                     colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
                                     shape = RoundedCornerShape(6.dp),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                     modifier = Modifier.height(30.dp)
                                 ) {
-                                    Text("+ Mask Baru", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("+ Baru", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 if (edit.masks.isNotEmpty()) {
                                     Text(
                                         text = "− Kecualikan",
                                         color = BearColors.TextPrimary,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(BearColors.SurfaceElevated)
                                             .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
                                             .clickable { viewModel.openObjectDetection(MaskOperation.SUBTRACT) }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    )
+                                    Text(
+                                        text = "∩ Irisan",
+                                        color = BearColors.TextPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(BearColors.SurfaceElevated)
+                                            .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                                            .clickable { viewModel.openObjectDetection(MaskOperation.INTERSECT) }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
                                     )
                                 }
                             }
@@ -1843,7 +2055,11 @@ fun EditorScreen(
                             ) {
                                 edit.masks.forEachIndexed { idx, layer ->
                                     val isSel = state.activeMaskIndex == idx
-                                    val opColor = if (layer.operation == MaskOperation.SUBTRACT) BearColors.Danger else BearColors.PrimaryCyan
+                                    val opColor = when (layer.operation) {
+                                        MaskOperation.SUBTRACT -> BearColors.Danger
+                                        MaskOperation.INTERSECT -> Color(0xFFF59E0B)
+                                        MaskOperation.ADD -> BearColors.PrimaryCyan
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(7.dp))
@@ -1863,7 +2079,7 @@ fun EditorScreen(
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text(
-                                                text = if (layer.operation == MaskOperation.SUBTRACT) "−" else "+",
+                                                text = layer.operation.symbol,
                                                 color = opColor,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold
@@ -1942,34 +2158,34 @@ fun EditorScreen(
                                 LrDivider()
                                 when (state.maskSubTab) {
                                     0 -> {
-                                        PrecisionSlider("Pencahayaan", activeMask.adjustments.exposure, -4f..4f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(exposure = v)) } }, unit = " EV", decimals = 2, tapStep = 0.1f)
-                                        PrecisionSlider("Kontras", activeMask.adjustments.contrast, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(contrast = v)) } })
-                                        PrecisionSlider("Sorotan", activeMask.adjustments.highlights, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(highlights = v)) } })
-                                        PrecisionSlider("Bayangan", activeMask.adjustments.shadows, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(shadows = v)) } })
+                                        PrecisionSlider("Pencahayaan", activeMask.adjustments.exposure, -4f..4f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(exposure = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Cahaya Mask") }, unit = " EV", decimals = 2, tapStep = 0.1f)
+                                        PrecisionSlider("Kontras", activeMask.adjustments.contrast, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(contrast = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Kontras Mask") })
+                                        PrecisionSlider("Sorotan", activeMask.adjustments.highlights, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(highlights = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Sorotan Mask") })
+                                        PrecisionSlider("Bayangan", activeMask.adjustments.shadows, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(shadows = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Bayangan Mask") })
                                     }
                                     1 -> {
-                                        PrecisionSlider("Suhu (Temp)", activeMask.adjustments.temp, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(temp = v)) } })
-                                        PrecisionSlider("Corak (Tint)", activeMask.adjustments.tint, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(tint = v)) } })
-                                        PrecisionSlider("Saturasi", activeMask.adjustments.saturation, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(saturation = v)) } })
-                                        PrecisionSlider("Pergeseran Hue", activeMask.adjustments.hue, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(hue = v)) } })
+                                        PrecisionSlider("Suhu (Temp)", activeMask.adjustments.temp, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(temp = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Suhu Mask") })
+                                        PrecisionSlider("Corak (Tint)", activeMask.adjustments.tint, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(tint = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Tint Mask") })
+                                        PrecisionSlider("Saturasi", activeMask.adjustments.saturation, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(saturation = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Saturasi Mask") })
+                                        PrecisionSlider("Pergeseran Hue", activeMask.adjustments.hue, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(hue = v)) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Hue Mask") })
                                     }
                                     else -> {
-                                        PrecisionSlider("Feather (Kelembutan)", activeMask.feather, 0f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(feather = v) } }, defaultValue = 50f)
+                                        PrecisionSlider("Feather (Kelembutan)", activeMask.feather, 0f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(feather = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Feather Mask") }, defaultValue = 50f)
                                         when (activeMask.type) {
                                             MaskType.LUMA_RANGE -> {
-                                                PrecisionSlider("Luma Minimum", activeMask.lumaMin * 100f, 0f..95f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(lumaMin = v / 100f) } }, defaultValue = 25f, unit = "%")
-                                                PrecisionSlider("Luma Maksimum", activeMask.lumaMax * 100f, 5f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(lumaMax = v / 100f) } }, defaultValue = 85f, unit = "%")
+                                                PrecisionSlider("Luma Minimum", activeMask.lumaMin * 100f, 0f..95f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(lumaMin = v / 100f) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Luma Min Mask") }, defaultValue = 25f, unit = "%")
+                                                PrecisionSlider("Luma Maksimum", activeMask.lumaMax * 100f, 5f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(lumaMax = v / 100f) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Luma Max Mask") }, defaultValue = 85f, unit = "%")
                                             }
                                             MaskType.COLOR_RANGE -> {
-                                                PrecisionSlider("Target Hue", activeMask.colorHue, 0f..360f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorHue = v) } }, defaultValue = 200f, unit = "°")
-                                                PrecisionSlider("Rentang Warna", activeMask.colorRange, 5f..120f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorRange = v) } }, defaultValue = 36f, unit = "°")
+                                                PrecisionSlider("Target Hue", activeMask.colorHue, 0f..360f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorHue = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Target Hue Mask") }, defaultValue = 200f, unit = "°")
+                                                PrecisionSlider("Rentang Warna", activeMask.colorRange, 5f..120f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorRange = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Rentang Warna Mask") }, defaultValue = 36f, unit = "°")
                                             }
                                             MaskType.BRUSH -> {
                                                 PrecisionSlider("Ukuran Kuas", state.maskBrushSize, 14f..110f, { viewModel.setMaskBrushSize(it) }, defaultValue = 42f, unit = " px")
-                                                PrecisionSlider("Aliran (Flow)", activeMask.flow, 10f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(flow = v) } }, defaultValue = 80f, unit = "%")
+                                                PrecisionSlider("Aliran (Flow)", activeMask.flow, 10f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(flow = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Flow Mask") }, defaultValue = 80f, unit = "%")
                                             }
                                             MaskType.RADIAL -> {
-                                                PrecisionSlider("Rotasi Radial", activeMask.rotationDeg, -180f..180f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(rotationDeg = v) } }, unit = "°")
+                                                PrecisionSlider("Rotasi Radial", activeMask.rotationDeg, -180f..180f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(rotationDeg = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Rotasi Mask") }, unit = "°")
                                             }
                                             else -> Unit
                                         }
@@ -2032,7 +2248,9 @@ fun EditorScreen(
                                 "Kekuatan Blur",
                                 edit.lensBlur.amount,
                                 0f..100f,
-                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(amount = v)) } }
+                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(amount = v)) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Kekuatan Blur") }
                             )
                             LrDivider()
                             LrSectionLabel("Bokeh")
@@ -2045,7 +2263,7 @@ fun EditorScreen(
                                         shapeIdx = shapeIdx,
                                         label = shapeLbl,
                                         selected = edit.lensBlur.bokehShape == shapeIdx,
-                                        onClick = { viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehShape = shapeIdx)) } },
+                                        onClick = { viewModel.updateEdit(true, "Bentuk Bokeh") { it.copy(lensBlur = it.lensBlur.copy(bokehShape = shapeIdx)) } },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -2055,6 +2273,8 @@ fun EditorScreen(
                                 edit.lensBlur.bokehBoost,
                                 0f..100f,
                                 { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehBoost = v)) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Sorotan Bokeh") },
                                 defaultValue = 35f
                             )
                             LrDivider()
@@ -2064,6 +2284,8 @@ fun EditorScreen(
                                 edit.lensBlur.feather,
                                 0f..100f,
                                 { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(feather = v)) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Feather Blur") },
                                 defaultValue = 45f
                             )
                             if (edit.lensBlur.mode == LensBlurMode.RADIAL) {
@@ -2072,6 +2294,8 @@ fun EditorScreen(
                                     edit.lensBlur.focusRadiusX * 100f,
                                     8f..65f,
                                     { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusX = v / 100f, focusRadiusY = v / 100f)) } },
+                                    onValueChangeStart = startHistory,
+                                    onValueChangeFinished = { commitHistory("Ubah Area Fokus Blur") },
                                     defaultValue = 26f,
                                     unit = "%"
                                 )
@@ -2081,6 +2305,8 @@ fun EditorScreen(
                                     edit.lensBlur.focusRadiusY * 100f,
                                     8f..60f,
                                     { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusY = v / 100f)) } },
+                                    onValueChangeStart = startHistory,
+                                    onValueChangeFinished = { commitHistory("Ubah Lebar Tilt-Shift") },
                                     defaultValue = 26f,
                                     unit = "%"
                                 )
@@ -2089,6 +2315,8 @@ fun EditorScreen(
                                     edit.lensBlur.tiltAngleDeg,
                                     -90f..90f,
                                     { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(tiltAngleDeg = v)) } },
+                                    onValueChangeStart = startHistory,
+                                    onValueChangeFinished = { commitHistory("Ubah Sudut Tilt-Shift") },
                                     unit = "°"
                                 )
                             }
@@ -2528,6 +2756,14 @@ fun EditorScreen(
                             state.presets.forEach { preset ->
                                 val isFav = preset.id in state.favoritePresetIds
                                 val isSel = preset.id == state.selectedPresetId
+                                val thumbBmp by produceState<Bitmap?>(initialValue = null, key1 = state.presetThumbSource, key2 = preset.id) {
+                                    val src = state.presetThumbSource
+                                    value = if (src != null && !src.isRecycled) {
+                                        withContext(Dispatchers.Default) {
+                                            ToneCurveMath.renderPresetThumbnail(src, preset.edit)
+                                        }
+                                    } else null
+                                }
                                 Column(
                                     modifier = Modifier
                                         .width(96.dp)
@@ -2535,25 +2771,31 @@ fun EditorScreen(
                                         .background(if (isSel) BearColors.CyanGlow else BearColors.SurfaceElevated)
                                         .border(1.dp, if (isSel) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(8.dp))
                                         .clickable { viewModel.applyPresetWithIntensity(preset) }
-                                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        .padding(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(54.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(BearColors.Background)
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(10.dp)
-                                                .clip(RoundedCornerShape(100.dp))
-                                                .background(if (isSel) BearColors.PrimaryCyan else BearColors.Border)
-                                        )
+                                        thumbBmp?.takeIf { !it.isRecycled }?.let { bmp ->
+                                            Image(
+                                                bitmap = bmp.asImageBitmap(),
+                                                contentDescription = preset.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
                                         Icon(
                                             Icons.Outlined.Star,
                                             contentDescription = "Favorit",
-                                            tint = if (isFav) BearColors.PrimaryCyan else BearColors.TextSecondary.copy(alpha = 0.6f),
+                                            tint = if (isFav) BearColors.PrimaryCyan else Color.White.copy(alpha = 0.72f),
                                             modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(4.dp)
                                                 .size(14.dp)
                                                 .clickable { viewModel.toggleFavoritePreset(preset.id) }
                                         )
@@ -2561,7 +2803,7 @@ fun EditorScreen(
                                     Text(
                                         text = preset.name,
                                         color = if (isSel) BearColors.PrimaryCyan else BearColors.TextPrimary,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.5.sp,
                                         fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1
                                     )
@@ -2661,14 +2903,19 @@ fun EditorScreen(
     }
 
     if (state.showObjectPicker) {
+        val opTitle = when (state.pendingMaskOp) {
+            MaskOperation.SUBTRACT -> "Kecualikan Area (−)"
+            MaskOperation.INTERSECT -> "Irisan Area (∩)"
+            MaskOperation.ADD -> "Tambah Mask & Smart Finder (+)"
+        }
         AlertDialog(
             onDismissRequest = { viewModel.dismissObjectPicker() },
             containerColor = BearColors.SurfaceElevated,
             title = {
                 Text(
-                    if (state.pendingMaskOp == MaskOperation.SUBTRACT) "Kecualikan Objek (-)" else "Deteksi & Smart Finder (+)",
+                    opTitle,
                     color = BearColors.TextPrimary,
-                    fontSize = 16.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             },
@@ -2677,6 +2924,42 @@ fun EditorScreen(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Text(
+                        "Mask Manual & Rentang (${state.pendingMaskOp.symbol})",
+                        color = BearColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            MaskType.BRUSH to "Kuas",
+                            MaskType.RADIAL to "Radial",
+                            MaskType.LINEAR to "Linear",
+                            MaskType.LUMA_RANGE to "Luma",
+                            MaskType.COLOR_RANGE to "Warna"
+                        ).forEach { (mType, lbl) ->
+                            Text(
+                                text = "${state.pendingMaskOp.symbol} $lbl",
+                                color = BearColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(BearColors.Surface)
+                                    .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        viewModel.addMask(mType, state.pendingMaskOp)
+                                        viewModel.dismissObjectPicker()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                     Text(
                         "Smart Object Finder (Gemini 3.5 Flash Lite)",
                         color = BearColors.PrimaryCyan,

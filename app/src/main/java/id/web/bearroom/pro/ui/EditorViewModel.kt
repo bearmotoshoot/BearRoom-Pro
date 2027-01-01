@@ -164,7 +164,9 @@ data class EditorUiState(
     val tapSelectActive: Boolean = false,
     val wbPickMode: Boolean = false,
     val targetColorPickMode: Boolean = false,
+    val curvePickMode: Boolean = false,
     val selectedHslIndex: Int = 0,
+    val gradingSubTab: Int = 0, // 0=Semua, 1=Bayangan, 2=Midtone, 3=Sorotan, 4=Global
     val cloneSourceNx: Float = -1f,
     val cloneSourceNy: Float = -1f,
     val clonePickingSource: Boolean = true,
@@ -204,6 +206,7 @@ data class EditorUiState(
     val gridFitMode: GridFitMode = GridFitMode.CROP,
     val isImporting: Boolean = false,
     val currentBitmap: Bitmap? = null,
+    val presetThumbSource: Bitmap? = null,
     val maskAtlasBitmap: Bitmap? = null,
     val subjectMaskBitmap: Bitmap? = null,
     val statusMessage: String? = null,
@@ -906,23 +909,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
             }.getOrNull()
 
+            val thumbSrc = bmp?.let { b ->
+                runCatching {
+                    val tw = 72
+                    val th = (tw.toFloat() * b.height / b.width.coerceAtLeast(1)).roundToInt().coerceIn(32, 96)
+                    Bitmap.createScaledBitmap(b, tw, th, true)
+                }.getOrNull()
+            }
+
             if (!isActive || _uiState.value.activePhoto?.id != targetId) {
                 bmp?.recycle()
+                thumbSrc?.recycle()
                 loadedAtlas?.recycle()
                 loadedSubj?.recycle()
                 return@launch
             }
             withContext(Dispatchers.Main) {
                 val previous = _uiState.value.currentBitmap
+                val prevThumb = _uiState.value.presetThumbSource
                 _uiState.update {
                     it.copy(
                         currentBitmap = bmp,
+                        presetThumbSource = thumbSrc,
                         maskAtlasBitmap = loadedAtlas,
                         subjectMaskBitmap = loadedSubj
                     )
                 }
                 if (previous != null && previous !== bmp && !previous.isRecycled && eraseUndoStack.none { it === previous }) {
                     previous.recycle()
+                }
+                if (prevThumb != null && prevThumb !== thumbSrc && !prevThumb.isRecycled) {
+                    prevThumb.recycle()
                 }
             }
         }
@@ -1019,15 +1036,53 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTab(tab: EditorTab) {
-        _uiState.update { it.copy(activeTab = tab, tapSelectActive = false) }
+        _uiState.update { it.copy(activeTab = tab, tapSelectActive = false, curvePickMode = false, wbPickMode = false, targetColorPickMode = false) }
     }
 
     fun setLightSubTab(subTab: Int) {
-        _uiState.update { it.copy(lightSubTab = subTab) }
+        _uiState.update { it.copy(lightSubTab = subTab, curvePickMode = false) }
     }
 
     fun setColorSubTab(subTab: Int) {
-        _uiState.update { it.copy(colorSubTab = subTab) }
+        _uiState.update { it.copy(colorSubTab = subTab, wbPickMode = false, targetColorPickMode = false) }
+    }
+
+    fun setGradingSubTab(subTab: Int) {
+        _uiState.update { it.copy(gradingSubTab = subTab.coerceIn(0, 4)) }
+    }
+
+    fun toggleBlackAndWhite() {
+        updateEdit(recordHistory = true, historyLabel = "Hitam & Putih (B&W)") { cur ->
+            val nextBw = !cur.colorMixer.isBlackAndWhite
+            cur.copy(colorMixer = cur.colorMixer.copy(isBlackAndWhite = nextBw))
+        }
+    }
+
+    fun toggleCurvePickMode() {
+        _uiState.update { it.copy(curvePickMode = !it.curvePickMode, wbPickMode = false, targetColorPickMode = false) }
+    }
+
+    fun sampleToneCurveLumaAt(nx: Float, ny: Float): Float {
+        val bmp = _uiState.value.currentBitmap ?: return 0.5f
+        val px = (nx * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+        val py = (ny * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+        val c = bmp.getPixel(px, py)
+        return ((0.2126f * Color.red(c) + 0.7152f * Color.green(c) + 0.0722f * Color.blue(c)) / 255f).coerceIn(0.05f, 0.95f)
+    }
+
+    fun adjustToneCurveAtLuma(lumaX: Float, baseY: Float, deltaY: Float) {
+        val safeX = lumaX.coerceIn(0.05f, 0.95f)
+        val nextY = (baseY + deltaY).coerceIn(0f, 1f)
+        updateEdit { cur ->
+            val pts = cur.toneCurve.master.sortedBy { it.x }.toMutableList()
+            val nearIdx = pts.indexOfFirst { abs(it.x - safeX) < 0.045f }
+            if (nearIdx in 1 until pts.lastIndex) {
+                pts[nearIdx] = pts[nearIdx].copy(y = nextY)
+            } else if (pts.size < 16) {
+                pts.add(id.web.bearroom.pro.data.CurvePoint(safeX, nextY))
+            }
+            cur.copy(toneCurve = cur.toneCurve.copy(master = pts.sortedBy { it.x }))
+        }
     }
 
     fun setMaskSubTab(subTab: Int) {
@@ -1953,7 +2008,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updateEdit(recordHistory = true) { cur ->
             val srcArr = p.colorMixer.asArray()
             val blendedMixer = if (p.colorMixer != defaultMixer) {
-                var m = defaultMixer
+                var m = defaultMixer.copy(isBlackAndWhite = p.colorMixer.isBlackAndWhite)
                 srcArr.forEachIndexed { idx, ch ->
                     m = m.updated(
                         idx,
@@ -1990,6 +2045,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     highlights = p.colorGrading.highlights.copy(
                         saturation = p.colorGrading.highlights.saturation * t,
                         luminance = p.colorGrading.highlights.luminance * t
+                    ),
+                    global = p.colorGrading.global.copy(
+                        saturation = p.colorGrading.global.saturation * t,
+                        luminance = p.colorGrading.global.luminance * t
                     ),
                     blending = p.colorGrading.blending,
                     balance = p.colorGrading.balance * t

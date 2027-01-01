@@ -318,5 +318,86 @@ object ToneCurveMath {
         val angle = -(bestIdx / 2f - 45f)
         return if (kotlin.math.abs(angle) > 0.3f && kotlin.math.abs(angle) <= 15f) angle else 0f
     }
+
+    /** Render cepat pratinjau Preset pada bitmap kecil (mis. 72px) untuk kartu Preset ala Lightroom. */
+    fun renderPresetThumbnail(source: Bitmap, edit: id.web.bearroom.pro.data.EditState): Bitmap {
+        val w = source.width.coerceAtLeast(1)
+        val h = source.height.coerceAtLeast(1)
+        val px = IntArray(w * h)
+        source.getPixels(px, 0, w, 0, 0, w, h)
+
+        val temp = edit.temp / 100f
+        val tint = edit.tint / 100f
+        val wbR = 1f + temp * 0.24f - tint * 0.05f
+        val wbG = 1f + tint * 0.16f
+        val wbB = 1f - temp * 0.26f - tint * 0.05f
+        val expGain = Math.pow(2.0, edit.exposure.toDouble()).toFloat()
+        val conGain = 1f + (edit.contrast / 100f) * 0.68f
+        val shAmt = edit.shadows / 100f
+        val hiAmt = edit.highlights / 100f
+        val blAmt = edit.blacks / 100f
+        val whAmt = edit.whites / 100f
+        val satAmt = edit.saturation / 100f
+        val vibAmt = edit.vibrance / 100f
+        val isBw = edit.colorMixer.isBlackAndWhite || satAmt <= -0.99f
+
+        val hasCurve = edit.toneCurve != id.web.bearroom.pro.data.ToneCurveState()
+        val param = if (edit.toneCurve.mode == id.web.bearroom.pro.data.CurveMode.PARAMETRIC) edit.toneCurve.parametric else null
+        val mLut = if (hasCurve) sampleChannelLut(edit.toneCurve.master, param) else null
+
+        fun wheelRgb(wh: id.web.bearroom.pro.data.ColorWheel): FloatArray {
+            val s = (wh.saturation / 100f).coerceIn(0f, 1f)
+            val rad = Math.toRadians(wh.hue.toDouble())
+            return floatArrayOf(
+                (kotlin.math.cos(rad) * s).toFloat(),
+                (kotlin.math.cos(rad - 2.0 * Math.PI / 3.0) * s).toFloat(),
+                (kotlin.math.cos(rad + 2.0 * Math.PI / 3.0) * s).toFloat()
+            )
+        }
+        val gSh = wheelRgb(edit.colorGrading.shadows)
+        val gHi = wheelRgb(edit.colorGrading.highlights)
+        val gGl = wheelRgb(edit.colorGrading.global)
+
+        for (i in px.indices) {
+            val c = px[i]
+            var r = (((c ushr 16) and 0xFF) / 255f) * wbR * expGain
+            var g = (((c ushr 8) and 0xFF) / 255f) * wbG * expGain
+            var b = ((c and 0xFF) / 255f) * wbB * expGain
+
+            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            val delta = shAmt * (1f - lum) * 0.25f + hiAmt * lum * 0.25f + blAmt * (1f - lum) * 0.14f + whAmt * lum * 0.15f
+            r = ((r + delta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+            g = ((g + delta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+            b = ((b + delta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+
+            if (mLut != null) {
+                r = mLut[(r * 255f).toInt().coerceIn(0, 255)]
+                g = mLut[(g * 255f).toInt().coerceIn(0, 255)]
+                b = mLut[(b * 255f).toInt().coerceIn(0, 255)]
+            }
+
+            val l2 = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            r = (r + gSh[0] * (1f - l2) * 0.30f + gHi[0] * l2 * 0.30f + gGl[0] * 0.22f).coerceIn(0f, 1f)
+            g = (g + gSh[1] * (1f - l2) * 0.30f + gHi[1] * l2 * 0.30f + gGl[1] * 0.22f).coerceIn(0f, 1f)
+            b = (b + gSh[2] * (1f - l2) * 0.30f + gHi[2] * l2 * 0.30f + gGl[2] * 0.22f).coerceIn(0f, 1f)
+
+            if (isBw) {
+                val bw = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
+                r = bw; g = bw; b = bw
+            } else if (satAmt != 0f || vibAmt != 0f) {
+                val l3 = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val mx = maxOf(r, g, b)
+                val mn = minOf(r, g, b)
+                val s = (mx - mn) / (mx + 1e-4f)
+                val f = (1f + satAmt + vibAmt * (1f - s * 0.72f) * 0.65f).coerceAtLeast(0f)
+                r = (l3 + (r - l3) * f).coerceIn(0f, 1f)
+                g = (l3 + (g - l3) * f).coerceIn(0f, 1f)
+                b = (l3 + (b - l3) * f).coerceIn(0f, 1f)
+            }
+
+            px[i] = Color.argb(255, (r * 255f).toInt().coerceIn(0, 255), (g * 255f).toInt().coerceIn(0, 255), (b * 255f).toInt().coerceIn(0, 255))
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
 }
 

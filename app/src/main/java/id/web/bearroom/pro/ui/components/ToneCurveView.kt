@@ -58,6 +58,8 @@ fun ToneCurveView(
     rHistogram: FloatArray? = null,
     gHistogram: FloatArray? = null,
     bHistogram: FloatArray? = null,
+    isCurvePickActive: Boolean = false,
+    onToggleCurvePick: (() -> Unit)? = null,
     onGestureStart: (() -> Unit)? = null,
     onGestureEnd: ((String) -> Unit)? = null
 ) {
@@ -185,22 +187,41 @@ fun ToneCurveView(
         if (toneCurve.mode == CurveMode.POINT) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                channelLabels.forEachIndexed { idx, label ->
-                    FilterChip(
-                        selected = activeChannel == idx,
-                        onClick = { activeChannel = idx },
-                        colors = neutralChipColors,
-                        label = {
-                            Text(
-                                text = label,
-                                fontSize = 11.sp,
-                                color = if (activeChannel == idx) channelColors[idx] else BearColors.TextSecondary,
-                                fontWeight = if (activeChannel == idx) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    channelLabels.forEachIndexed { idx, label ->
+                        FilterChip(
+                            selected = activeChannel == idx,
+                            onClick = { activeChannel = idx },
+                            colors = neutralChipColors,
+                            label = {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    color = if (activeChannel == idx) channelColors[idx] else BearColors.TextSecondary,
+                                    fontWeight = if (activeChannel == idx) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        )
+                    }
+                }
+                if (onToggleCurvePick != null) {
+                    Text(
+                        text = if (isCurvePickActive) "Aktif: Tarik" else "Tarik Foto",
+                        color = if (isCurvePickActive) BearColors.Background else BearColors.PrimaryCyan,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isCurvePickActive) BearColors.PrimaryCyan else BearColors.SurfaceElevated)
+                            .border(0.8.dp, if (isCurvePickActive) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                            .clickable { onToggleCurvePick() }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
                     )
                 }
             }
@@ -449,10 +470,82 @@ fun ToneCurveView(
             }
         } else {
             val p = toneCurve.parametric
-            PrecisionSlider("Sorotan", p.highlights, -100f..100f, { v -> onChange(toneCurve.copy(parametric = p.copy(highlights = v))) })
-            PrecisionSlider("Terang", p.lights, -100f..100f, { v -> onChange(toneCurve.copy(parametric = p.copy(lights = v))) })
-            PrecisionSlider("Gelap", p.darks, -100f..100f, { v -> onChange(toneCurve.copy(parametric = p.copy(darks = v))) })
-            PrecisionSlider("Bayangan", p.shadows, -100f..100f, { v -> onChange(toneCurve.copy(parametric = p.copy(shadows = v))) })
+            // Pratinjau kurva parametrik dengan 4 pita zona nada khas Lightroom (Bayangan | Gelap | Terang | Sorotan)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(112.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BearColors.Background)
+                    .border(1.dp, BearColors.Border, RoundedCornerShape(10.dp))
+            ) {
+                val w = size.width
+                val h = size.height
+                // 4 pita zona halus
+                val zoneAlphas = listOf(0.05f, 0.025f, 0.05f, 0.08f)
+                for (z in 0 until 4) {
+                    drawRect(
+                        color = BearColors.TextPrimary.copy(alpha = zoneAlphas[z]),
+                        topLeft = Offset(w * (z / 4f), 0f),
+                        size = androidx.compose.ui.geometry.Size(w / 4f, h)
+                    )
+                }
+                for (i in 1..3) {
+                    drawLine(BearColors.Border.copy(alpha = 0.45f), Offset(w * (i / 4f), 0f), Offset(w * (i / 4f), h), 1f)
+                    drawLine(BearColors.Border.copy(alpha = 0.35f), Offset(0f, h * (i / 4f)), Offset(w, h * (i / 4f)), 1f)
+                }
+                drawLine(
+                    color = BearColors.TextSecondary.copy(alpha = 0.35f),
+                    start = Offset(0f, h),
+                    end = Offset(w, 0f),
+                    strokeWidth = 1.2f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                )
+                val paramLut = ToneCurveMath.sampleChannelLut(
+                    listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)),
+                    parametric = p
+                )
+                val path = Path()
+                for (i in 0 until 256) {
+                    val px = (i / 255f) * w
+                    val py = (1f - paramLut[i]) * h
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                drawPath(path, BearColors.TextPrimary, style = Stroke(width = 2.6f))
+            }
+            Spacer(Modifier.height(4.dp))
+            PrecisionSlider(
+                "Sorotan",
+                p.highlights,
+                -100f..100f,
+                onValueChange = { v -> onChange(toneCurve.copy(parametric = p.copy(highlights = v))) },
+                onValueChangeStart = { currentOnStart?.invoke() },
+                onValueChangeFinished = { currentOnEnd?.invoke("Ubah Sorotan Parametrik") }
+            )
+            PrecisionSlider(
+                "Terang",
+                p.lights,
+                -100f..100f,
+                onValueChange = { v -> onChange(toneCurve.copy(parametric = p.copy(lights = v))) },
+                onValueChangeStart = { currentOnStart?.invoke() },
+                onValueChangeFinished = { currentOnEnd?.invoke("Ubah Terang Parametrik") }
+            )
+            PrecisionSlider(
+                "Gelap",
+                p.darks,
+                -100f..100f,
+                onValueChange = { v -> onChange(toneCurve.copy(parametric = p.copy(darks = v))) },
+                onValueChangeStart = { currentOnStart?.invoke() },
+                onValueChangeFinished = { currentOnEnd?.invoke("Ubah Gelap Parametrik") }
+            )
+            PrecisionSlider(
+                "Bayangan",
+                p.shadows,
+                -100f..100f,
+                onValueChange = { v -> onChange(toneCurve.copy(parametric = p.copy(shadows = v))) },
+                onValueChangeStart = { currentOnStart?.invoke() },
+                onValueChangeFinished = { currentOnEnd?.invoke("Ubah Bayangan Parametrik") }
+            )
         }
     }
 }

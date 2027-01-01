@@ -16,6 +16,7 @@ uniform vec2 uPerspective;      // x=vertical, y=horizontal
 uniform vec4 uTileUvRect;       // x=u0, y=v0, z=u1, w=v1 (for 2048x2048 tiled export)
 uniform float uSrcAspect;       // imageWidth / imageHeight
 uniform vec2 uEffSize;          // (1, uSrcAspect) saat 90°/270°, (uSrcAspect, 1) saat 0°/180°
+uniform float uStraightenScale; // Auto-zoom saat meluruskan (-45..45°) agar sudut bebas bingkai hitam
 
 out vec2 vUv;
 out vec2 vRawUv;
@@ -32,11 +33,11 @@ void main() {
     float pz = 1.0 + c.y * uPerspective.x * 0.45 + c.x * uPerspective.y * 0.45;
     c /= max(pz, 0.25);
 
-    // Aspect-safe rotation (support 90/180/270 + fine -45..+45 deg without stretching)
+    // Aspect-safe rotation + Lightroom auto-crop scale agar sudut tetap terisi foto
     vec2 q = vec2(c.x * max(uEffSize.x, 0.001), c.y * max(uEffSize.y, 0.001));
     float cs = cos(uRotationRad);
     float sn = sin(uRotationRad);
-    vec2 s = vec2(q.x * cs + q.y * sn, -q.x * sn + q.y * cs);
+    vec2 s = vec2(q.x * cs + q.y * sn, -q.x * sn + q.y * cs) * clamp(uStraightenScale, 0.2, 1.0);
     c = vec2(s.x / max(uSrcAspect, 0.001), s.y);
     vUv = c + 0.5;
 
@@ -90,15 +91,23 @@ uniform float uTint;             // -1..1
 uniform float uVibrance;         // -1..1
 uniform float uSaturation;       // -1..1
 
-// HSL 8-Channel Color Mixer: vec3(hueShift, satShift, lumShift)
+// HSL 8-Channel Color Mixer: vec3(hueShift, satShift, lumShift) + mode Hitam & Putih
 uniform vec3 uHsl[8];
+uniform int uIsBW;
 
-// 3-Way Color Grading Wheels (linear RGB tint + lum)
+// 3-Way + Global Color Grading Wheels (linear RGB tint + lum)
 uniform vec4 uGradeShadows;      // rgb=tint, a=lum
 uniform vec4 uGradeMidtones;
 uniform vec4 uGradeHighlights;
+uniform vec4 uGradeGlobal;
 uniform float uGradeBlending;    // 0..1
 uniform float uGradeBalance;     // -1..1
+
+// Live 4-Corner Quad Perspective Homography (inverse dst -> src)
+uniform int uUseQuad;
+uniform vec3 uQuadRow0;
+uniform vec3 uQuadRow1;
+uniform vec3 uQuadRow2;
 
 // Color Calibration (RGB Primaries + Shadow Tint)
 uniform float uCalShadowTint;    // -1..1
@@ -202,6 +211,12 @@ vec3 applyHslMixer(vec3 c) {
         dSat += uHsl[i].y * w;
         dLum += uHsl[i].z * w;
     }
+    if (uIsBW == 1) {
+        // B&W Mix ala Lightroom: luminansi kanal warna mengatur kecerahan abu-abu
+        float baseL = dot(clamp(c, 0.0, 1.0), LUMA);
+        float bw = clamp(baseL * (1.0 + dLum * 0.65), 0.0, 1.5);
+        return vec3(bw);
+    }
     hsv.x = fract(hsv.x + dHue * 0.085);
     hsv.y = clamp(hsv.y * (1.0 + dSat * 0.85), 0.0, 1.0);
     vec3 outRgb = hsvToRgb(hsv);
@@ -220,6 +235,7 @@ vec3 applyColorGrading(vec3 c) {
     outC += uGradeShadows.rgb * wS * 0.35 + uGradeShadows.a * wS * 0.12;
     outC += uGradeMidtones.rgb * wM * 0.28 + uGradeMidtones.a * wM * 0.12;
     outC += uGradeHighlights.rgb * wH * 0.35 + uGradeHighlights.a * wH * 0.12;
+    outC += uGradeGlobal.rgb * 0.26 + uGradeGlobal.a * 0.10;
     return max(outC, vec3(0.0));
 }
 
@@ -292,7 +308,17 @@ vec3 applyMaskGrade(vec3 c, vec4 tone1, vec4 tone2) {
 }
 
 void main() {
-    vec2 uv = barrelDistort(vUv, uLensDistortion);
+    vec2 baseUv = vUv;
+    if (uUseQuad == 1) {
+        vec3 p = vec3(baseUv, 1.0);
+        float qw = dot(uQuadRow2, p);
+        if (abs(qw) < 1e-5) {
+            fragColor = vec4(0.055, 0.055, 0.055, 1.0);
+            return;
+        }
+        baseUv = vec2(dot(uQuadRow0, p), dot(uQuadRow1, p)) / qw;
+    }
+    vec2 uv = barrelDistort(baseUv, uLensDistortion);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         fragColor = vec4(0.055, 0.055, 0.055, 1.0); // Neutral #0E0E0E
         return;
@@ -350,7 +376,7 @@ void main() {
     float vibAmt = uVibrance * (1.0 - sat * 0.72);
     color = mix(vec3(luma), color, max(0.0, 1.0 + uSaturation + vibAmt * 0.65));
 
-    // Terapkan hingga 4 layer mask aktif (per-layer tone + subtract carving)
+    // Terapkan hingga 4 layer mask aktif (Tambah +, Kecualikan -, Irisan ∩)
     float overlayAlpha = 0.0;
     float maskWeights[4];
     for (int i = 0; i < 4; i++) {
@@ -358,12 +384,16 @@ void main() {
     }
     for (int i = 0; i < 4; i++) {
         if (i >= uMaskCount) break;
-        if (uMaskOp[i] > 0.0) {
+        if (uMaskOp[i] > 0.5 && uMaskOp[i] < 1.5) {
             float mw = maskWeights[i];
             for (int j = i + 1; j < 4; j++) {
                 if (j >= uMaskCount) break;
-                if (uMaskOp[j] < 0.0) {
+                if (uMaskOp[j] < -0.5) {
                     mw = clamp(mw * (1.0 - maskWeights[j]), 0.0, 1.0);
+                } else if (uMaskOp[j] > 1.5) {
+                    mw = clamp(mw * maskWeights[j], 0.0, 1.0);
+                } else {
+                    break;
                 }
             }
             if (mw > 0.001) {
@@ -443,6 +473,13 @@ uniform vec2 uFocusRadius;
 uniform float uTiltAngleRad;
 uniform int uBokehShape;         // 0=Round, 1=Pentagon, 2=Swirl Cat's Eye
 uniform int uVisualizeDepth;     // 1=overlay depth focus map
+uniform vec4 uCropViewBounds;    // (left, top, width, height) dari area potong di FBO
+uniform float uSubjRotRad;
+uniform vec2 uSubjFlip;
+uniform vec2 uSubjPerspective;
+uniform float uSubjSrcAspect;
+uniform vec2 uSubjEffSize;
+uniform float uSubjStraightenScale;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
@@ -452,13 +489,27 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+vec2 mapFboTopDownToSubjectUv(vec2 fullTopDown) {
+    vec2 c = fullTopDown - 0.5;
+    c *= uSubjFlip;
+    float pz = 1.0 + c.y * uSubjPerspective.x * 0.45 + c.x * uSubjPerspective.y * 0.45;
+    c /= max(pz, 0.25);
+    vec2 q = vec2(c.x * max(uSubjEffSize.x, 0.001), c.y * max(uSubjEffSize.y, 0.001));
+    float cs = cos(uSubjRotRad);
+    float sn = sin(uSubjRotRad);
+    vec2 s = vec2(q.x * cs + q.y * sn, -q.x * sn + q.y * cs) * clamp(uSubjStraightenScale, 0.2, 1.0);
+    return vec2(s.x / max(uSubjSrcAspect, 0.001), s.y) + 0.5;
+}
+
 float evalBlurFactor(vec2 uv) {
     if (uBlurMode == 0 || uBlurAmount <= 0.001) return 0.0;
-    vec2 topDownUv = vec2(uv.x, 1.0 - uv.y);
-    vec2 d = topDownUv - uFocusCenter;
+    vec2 fullTopDown = vec2(uv.x, 1.0 - uv.y);
+    vec2 viewTopDown = (fullTopDown - uCropViewBounds.xy) / max(uCropViewBounds.zw, vec2(0.01));
+    vec2 d = viewTopDown - uFocusCenter;
     float f = max(uBlurFeather, 0.08);
     if (uBlurMode == 3 && uHasSubjectMask == 1) {
-        float subj = texture(uSubjectMaskTex, clamp(topDownUv, 0.0, 1.0)).r;
+        vec2 subjUv = mapFboTopDownToSubjectUv(fullTopDown);
+        float subj = texture(uSubjectMaskTex, clamp(subjUv, 0.0, 1.0)).r;
         float edgeLow = max(0.05, 0.5 - f * 0.45);
         float edgeHigh = min(0.95, 0.5 + f * 0.45);
         return (1.0 - smoothstep(edgeLow, edgeHigh, subj)) * uBlurAmount;

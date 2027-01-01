@@ -102,6 +102,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var gLensDistortion = -1
     private var gLensVignette = -1
     private var gChromaticAb = -1
+    private var gStraightenScale = -1
     private var gExposure = -1
     private var gContrast = -1
     private var gHighlights = -1
@@ -113,11 +114,17 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var gVibrance = -1
     private var gSaturation = -1
     private var gHsl = -1
+    private var gIsBW = -1
     private var gGradeShadows = -1
     private var gGradeMidtones = -1
     private var gGradeHighlights = -1
+    private var gGradeGlobal = -1
     private var gGradeBlending = -1
     private var gGradeBalance = -1
+    private var gUseQuad = -1
+    private var gQuadRow0 = -1
+    private var gQuadRow1 = -1
+    private var gQuadRow2 = -1
     private var gCalShadowTint = -1
     private var gCalRed = -1
     private var gCalGreen = -1
@@ -141,6 +148,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var fTileUvRect = -1
     private var fSrcAspect = -1
     private var fEffSize = -1
+    private var fStraightenScale = -1
     private var fTexelSize = -1
     private var fShowOriginal = -1
     private var fTexture = -1
@@ -172,6 +180,15 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var fTiltAngleRad = -1
     private var fBokehShape = -1
     private var fVisualizeDepth = -1
+    private var fCropViewBounds = -1
+    private var fSubjRotRad = -1
+    private var fSubjFlip = -1
+    private var fSubjPerspective = -1
+    private var fSubjSrcAspect = -1
+    private var fSubjEffSize = -1
+    private var fSubjStraightenScale = -1
+    private val quadMatrixCache = android.graphics.Matrix()
+    private val quadValuesCache = FloatArray(9)
 
     // Quad untuk membaca Android Bitmap (v=0 di atas) ke FBO OpenGL (v=0 di bawah) & untuk export glReadPixels
     private val quadCoords = floatArrayOf(
@@ -363,9 +380,10 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
 
         // fboTexId disimpan bottom-up (v=0 bawah, v=1 atas), sedangkan crop top/bottom top-down
         val finishTileRect = if (hasCropRect) floatArrayOf(cl, 1f - cb, cr, 1f - ct) else floatArrayOf(0f, 0f, 1f, 1f)
+        val cropViewBounds = floatArrayOf(cl, ct, (cr - cl).coerceAtLeast(0.01f), (cb - ct).coerceAtLeast(0.01f))
 
         GLES30.glUseProgram(progFinish)
-        bindFinishUniforms(state, fitX * zoom, fitY * zoom, panX, panY, finishTileRect)
+        bindFinishUniforms(state, fitX * zoom, fitY * zoom, panX, panY, finishTileRect, cropViewBounds)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
         GLES30.glUniform1i(fTexture, 0)
@@ -378,7 +396,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     fun renderTileToPixels(
         state: EditState,
         tileU0: Float, tileV0: Float, tileU1: Float, tileV1: Float,
-        tileWidth: Int, tileHeight: Int
+        tileWidth: Int, tileHeight: Int,
+        cropViewBounds: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ): IntArray {
         val outBuf = ByteBuffer.allocateDirect(tileWidth * tileHeight * 4).order(ByteOrder.nativeOrder())
         ensureRenderFbo(tileWidth, tileHeight)
@@ -412,7 +431,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, exportFboId)
         GLES30.glViewport(0, 0, tileWidth, tileHeight)
         GLES30.glUseProgram(progFinish)
-        bindFinishUniforms(state, 1f, 1f, 0f, 0f)
+        bindFinishUniforms(state, 1f, 1f, 0f, 0f, cropViewBounds = cropViewBounds)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
         GLES30.glUniform1i(fTexture, 0)
@@ -447,6 +466,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         gTileUvRect = GLES30.glGetUniformLocation(g, "uTileUvRect")
         gSrcAspect = GLES30.glGetUniformLocation(g, "uSrcAspect")
         gEffSize = GLES30.glGetUniformLocation(g, "uEffSize")
+        gStraightenScale = GLES30.glGetUniformLocation(g, "uStraightenScale")
         gTexelSize = GLES30.glGetUniformLocation(g, "uTexelSize")
         gShowOriginal = GLES30.glGetUniformLocation(g, "uShowOriginal")
         gSplitCompare = GLES30.glGetUniformLocation(g, "uSplitCompare")
@@ -472,11 +492,17 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         gVibrance = GLES30.glGetUniformLocation(g, "uVibrance")
         gSaturation = GLES30.glGetUniformLocation(g, "uSaturation")
         gHsl = GLES30.glGetUniformLocation(g, "uHsl")
+        gIsBW = GLES30.glGetUniformLocation(g, "uIsBW")
         gGradeShadows = GLES30.glGetUniformLocation(g, "uGradeShadows")
         gGradeMidtones = GLES30.glGetUniformLocation(g, "uGradeMidtones")
         gGradeHighlights = GLES30.glGetUniformLocation(g, "uGradeHighlights")
+        gGradeGlobal = GLES30.glGetUniformLocation(g, "uGradeGlobal")
         gGradeBlending = GLES30.glGetUniformLocation(g, "uGradeBlending")
         gGradeBalance = GLES30.glGetUniformLocation(g, "uGradeBalance")
+        gUseQuad = GLES30.glGetUniformLocation(g, "uUseQuad")
+        gQuadRow0 = GLES30.glGetUniformLocation(g, "uQuadRow0")
+        gQuadRow1 = GLES30.glGetUniformLocation(g, "uQuadRow1")
+        gQuadRow2 = GLES30.glGetUniformLocation(g, "uQuadRow2")
         gCalShadowTint = GLES30.glGetUniformLocation(g, "uCalShadowTint")
         gCalRed = GLES30.glGetUniformLocation(g, "uCalRed")
         gCalGreen = GLES30.glGetUniformLocation(g, "uCalGreen")
@@ -502,6 +528,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         fTileUvRect = GLES30.glGetUniformLocation(f, "uTileUvRect")
         fSrcAspect = GLES30.glGetUniformLocation(f, "uSrcAspect")
         fEffSize = GLES30.glGetUniformLocation(f, "uEffSize")
+        fStraightenScale = GLES30.glGetUniformLocation(f, "uStraightenScale")
         fTexelSize = GLES30.glGetUniformLocation(f, "uTexelSize")
         fShowOriginal = GLES30.glGetUniformLocation(f, "uShowOriginal")
         fTexture = GLES30.glGetUniformLocation(f, "uTexture")
@@ -533,6 +560,24 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         fTiltAngleRad = GLES30.glGetUniformLocation(f, "uTiltAngleRad")
         fBokehShape = GLES30.glGetUniformLocation(f, "uBokehShape")
         fVisualizeDepth = GLES30.glGetUniformLocation(f, "uVisualizeDepth")
+        fCropViewBounds = GLES30.glGetUniformLocation(f, "uCropViewBounds")
+        fSubjRotRad = GLES30.glGetUniformLocation(f, "uSubjRotRad")
+        fSubjFlip = GLES30.glGetUniformLocation(f, "uSubjFlip")
+        fSubjPerspective = GLES30.glGetUniformLocation(f, "uSubjPerspective")
+        fSubjSrcAspect = GLES30.glGetUniformLocation(f, "uSubjSrcAspect")
+        fSubjEffSize = GLES30.glGetUniformLocation(f, "uSubjEffSize")
+        fSubjStraightenScale = GLES30.glGetUniformLocation(f, "uSubjStraightenScale")
+    }
+
+    private fun computeAutoStraightenScale(rotationDeg: Float, effAspect: Float): Float {
+        val absDeg = kotlin.math.abs(rotationDeg)
+        if (absDeg < 0.05f) return 1f
+        val rad = Math.toRadians(absDeg.toDouble())
+        val c = kotlin.math.cos(rad).toFloat()
+        val s = kotlin.math.sin(rad).toFloat()
+        val r = effAspect.coerceIn(0.2f, 5f)
+        val factor = maxOf(c + s / r, c + s * r).coerceAtLeast(1f)
+        return (1f / factor).coerceIn(0.25f, 1f)
     }
 
     private fun bindGradeUniforms(
@@ -543,7 +588,9 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     ) {
         val srcAspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
         val oddTurns = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
+        val effAspect = if (oddTurns) (1f / srcAspect).coerceIn(0.2f, 5f) else srcAspect
         val totalDeg = state.crop.quarterTurns * 90.0 + state.crop.rotationDeg.toDouble()
+        val straightenScale = if (state.crop.useQuadTransform) 1f else computeAutoStraightenScale(state.crop.rotationDeg, effAspect)
 
         GLES30.glUniform2f(gZoomPanScale, scaleX, scaleY)
         GLES30.glUniform2f(gPanOffset, offX, offY)
@@ -557,6 +604,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         } else {
             GLES30.glUniform2f(gEffSize, srcAspect, 1f)
         }
+        GLES30.glUniform1f(gStraightenScale, straightenScale)
         GLES30.glUniform2f(gTexelSize, 1f / imageWidth.coerceAtLeast(1), 1f / imageHeight.coerceAtLeast(1))
         GLES30.glUniform1i(gShowOriginal, if (showOriginal) 1 else 0)
         GLES30.glUniform1i(gSplitCompare, if (splitCompare) 1 else 0)
@@ -587,15 +635,36 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             hslBuffer[idx * 3 + 2] = ch.luminance / 100f
         }
         GLES30.glUniform3fv(gHsl, 8, hslBuffer, 0)
+        GLES30.glUniform1i(gIsBW, if (state.colorMixer.isBlackAndWhite) 1 else 0)
 
         val sh = wheelToRgb(state.colorGrading.shadows)
         val md = wheelToRgb(state.colorGrading.midtones)
         val hi = wheelToRgb(state.colorGrading.highlights)
+        val gl = wheelToRgb(state.colorGrading.global)
         GLES30.glUniform4f(gGradeShadows, sh[0], sh[1], sh[2], state.colorGrading.shadows.luminance / 100f)
         GLES30.glUniform4f(gGradeMidtones, md[0], md[1], md[2], state.colorGrading.midtones.luminance / 100f)
         GLES30.glUniform4f(gGradeHighlights, hi[0], hi[1], hi[2], state.colorGrading.highlights.luminance / 100f)
+        GLES30.glUniform4f(gGradeGlobal, gl[0], gl[1], gl[2], state.colorGrading.global.luminance / 100f)
         GLES30.glUniform1f(gGradeBlending, state.colorGrading.blending / 100f)
         GLES30.glUniform1f(gGradeBalance, state.colorGrading.balance / 100f)
+
+        val useQuad = state.crop.useQuadTransform
+        GLES30.glUniform1i(gUseQuad, if (useQuad) 1 else 0)
+        if (useQuad) {
+            val q = state.crop.quad
+            val dstPts = floatArrayOf(q.tlX, q.tlY, q.trX, q.trY, q.brX, q.brY, q.blX, q.blY)
+            val srcPts = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+            if (quadMatrixCache.setPolyToPoly(dstPts, 0, srcPts, 0, 4)) {
+                quadMatrixCache.getValues(quadValuesCache)
+                GLES30.glUniform3f(gQuadRow0, quadValuesCache[0], quadValuesCache[1], quadValuesCache[2])
+                GLES30.glUniform3f(gQuadRow1, quadValuesCache[3], quadValuesCache[4], quadValuesCache[5])
+                GLES30.glUniform3f(gQuadRow2, quadValuesCache[6], quadValuesCache[7], quadValuesCache[8])
+            } else {
+                GLES30.glUniform3f(gQuadRow0, 1f, 0f, 0f)
+                GLES30.glUniform3f(gQuadRow1, 0f, 1f, 0f)
+                GLES30.glUniform3f(gQuadRow2, 0f, 0f, 1f)
+            }
+        }
         val cal = state.colorCalibration
         GLES30.glUniform1f(gCalShadowTint, cal.shadowTint / 100f)
         GLES30.glUniform2f(gCalRed, cal.redHue / 100f, cal.redSat / 100f)
@@ -639,7 +708,12 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
                     GLES30.glUniform4f(gMaskParams[i], modeCode, featherNorm, invFlag, 0f)
                 }
             }
-            GLES30.glUniform1f(gMaskOp[i], if (m.operation == MaskOperation.SUBTRACT) -1f else 1f)
+            val opCode = when (m.operation) {
+                MaskOperation.ADD -> 1f
+                MaskOperation.SUBTRACT -> -1f
+                MaskOperation.INTERSECT -> 2f
+            }
+            GLES30.glUniform1f(gMaskOp[i], opCode)
             GLES30.glUniform4f(
                 gMaskTone[i],
                 m.adjustments.exposure / 2f,
@@ -661,7 +735,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         state: EditState,
         scaleX: Float, scaleY: Float,
         offX: Float, offY: Float,
-        tileRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+        tileRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
+        cropViewBounds: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ) {
         GLES30.glUniform2f(fZoomPanScale, scaleX, scaleY)
         GLES30.glUniform2f(fPanOffset, offX, offY)
@@ -671,9 +746,23 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform4f(fTileUvRect, tileRect[0], tileRect[1], tileRect[2], tileRect[3])
         GLES30.glUniform1f(fSrcAspect, 1f)
         GLES30.glUniform2f(fEffSize, 1f, 1f)
+        GLES30.glUniform1f(fStraightenScale, 1f)
         GLES30.glUniform2f(fTexelSize, 1f / fboWidth.coerceAtLeast(1), 1f / fboHeight.coerceAtLeast(1))
         GLES30.glUniform1i(fShowOriginal, if (showOriginal) 1 else 0)
         GLES30.glUniform1i(fHasSubjectMask, if (hasSubjectMask) 1 else 0)
+
+        val srcAspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
+        val oddTurns = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
+        val effAspect = if (oddTurns) (1f / srcAspect).coerceIn(0.2f, 5f) else srcAspect
+        val totalDeg = state.crop.quarterTurns * 90.0 + state.crop.rotationDeg.toDouble()
+        val straightenScale = if (state.crop.useQuadTransform) 1f else computeAutoStraightenScale(state.crop.rotationDeg, effAspect)
+        GLES30.glUniform4f(fCropViewBounds, cropViewBounds[0], cropViewBounds[1], cropViewBounds[2], cropViewBounds[3])
+        GLES30.glUniform1f(fSubjRotRad, Math.toRadians(totalDeg).toFloat())
+        GLES30.glUniform2f(fSubjFlip, if (state.crop.flipHorizontal) -1f else 1f, if (state.crop.flipVertical) -1f else 1f)
+        GLES30.glUniform2f(fSubjPerspective, state.crop.perspectiveVertical / 100f, state.crop.perspectiveHorizontal / 100f)
+        GLES30.glUniform1f(fSubjSrcAspect, srcAspect)
+        if (oddTurns) GLES30.glUniform2f(fSubjEffSize, 1f, srcAspect) else GLES30.glUniform2f(fSubjEffSize, srcAspect, 1f)
+        GLES30.glUniform1f(fSubjStraightenScale, straightenScale)
 
         GLES30.glUniform1f(fTextureAmt, state.texture / 100f)
         GLES30.glUniform1f(fClarity, state.clarity / 100f)
