@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
@@ -12,35 +13,77 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class IndexedApiKey(
+    val slotNumber: Int, // 1..11
+    val value: String
+)
+
 data class CloudflareCredentials(
     val accountId: String = "",
-    val apiToken: String = ""
+    val apiToken: String = "",
+    val slotNumber: Int = 1 // 1..2
 ) {
     val isValid: Boolean get() = accountId.isNotBlank() && apiToken.isNotBlank()
 }
 
 data class AiKeyConfig(
     val mode: AiEngineMode = AiEngineMode.OFFLINE,
-    val geminiKey1: String = "",
-    val geminiKey2: String = "",
+    val geminiKeys: List<String> = List(GEMINI_SLOT_COUNT) { "" },
     val cfAccount1: String = "",
     val cfToken1: String = "",
     val cfAccount2: String = "",
     val cfToken2: String = ""
 ) {
+    companion object {
+        const val GEMINI_SLOT_COUNT = 11
+        const val CLOUDFLARE_SLOT_COUNT = 2
+
+        fun normalizeGeminiSlots(raw: List<String>): List<String> =
+            List(GEMINI_SLOT_COUNT) { idx -> raw.getOrNull(idx)?.trim().orEmpty() }
+
+        /** Parse bulk pasted keys separated by commas, semicolons, whitespace, or newlines. */
+        fun parseBulkKeys(rawText: String): List<String> {
+            val tokens = rawText
+                .split(Regex("[,;\\r\\n]+"))
+                .map { it.trim().trim('"', '\'') }
+                .filter { it.isNotEmpty() }
+                .take(GEMINI_SLOT_COUNT)
+            return normalizeGeminiSlots(tokens)
+        }
+    }
+
+    fun normalizedGeminiKeys(): List<String> = normalizeGeminiSlots(geminiKeys)
+
+    fun withGeminiSlot(index: Int, value: String): AiKeyConfig {
+        if (index !in 0 until GEMINI_SLOT_COUNT) return this
+        val next = normalizedGeminiKeys().toMutableList()
+        next[index] = value
+        return copy(geminiKeys = next)
+    }
+
+    fun withBulkGeminiKeys(rawText: String): AiKeyConfig {
+        return copy(geminiKeys = parseBulkKeys(rawText))
+    }
+
+    fun indexedGeminiKeys(): List<IndexedApiKey> =
+        normalizedGeminiKeys().mapIndexedNotNull { idx, key ->
+            if (key.isNotEmpty()) IndexedApiKey(slotNumber = idx + 1, value = key) else null
+        }
+
     fun activeGeminiKeys(): List<String> =
-        listOf(geminiKey1.trim(), geminiKey2.trim()).filter { it.isNotEmpty() }
+        indexedGeminiKeys().map { it.value }
 
     fun activeCloudflareSlots(): List<CloudflareCredentials> =
         listOf(
-            CloudflareCredentials(cfAccount1.trim(), cfToken1.trim()),
-            CloudflareCredentials(cfAccount2.trim(), cfToken2.trim())
+            CloudflareCredentials(cfAccount1.trim(), cfToken1.trim(), slotNumber = 1),
+            CloudflareCredentials(cfAccount2.trim(), cfToken2.trim(), slotNumber = 2)
         ).filter { it.isValid }
 }
 
 /**
- * Penyimpanan lokal terenkripsi AndroidKeyStore (AES-256-GCM) untuk API Key Gemini & Cloudflare.
- * Kunci tidak pernah disimpan dalam bentuk plaintext atau hardcoded di kode sumber.
+ * Penyimpanan lokal terenkripsi AndroidKeyStore (AES-256-GCM) untuk 11 API Key Gemini
+ * & 2 Akun Cloudflare Workers AI. Kunci tidak pernah disimpan dalam bentuk plaintext
+ * atau hardcoded di kode sumber.
  */
 object AiKeyVault {
     private const val KEY_ALIAS = "bearroom_ai_vault_aes_v1"
@@ -67,10 +110,16 @@ object AiKeyVault {
     }
 
     fun save(context: Context, config: AiKeyConfig) {
+        val normalized = config.normalizedGeminiKeys()
+        val keyArray = JSONArray().apply {
+            normalized.forEach { put(it) }
+        }
         val json = JSONObject().apply {
             put("mode", config.mode.name)
-            put("geminiKey1", config.geminiKey1.trim())
-            put("geminiKey2", config.geminiKey2.trim())
+            put("geminiKeys", keyArray)
+            // Legacy compatibility fields
+            put("geminiKey1", normalized.getOrElse(0) { "" })
+            put("geminiKey2", normalized.getOrElse(1) { "" })
             put("cfAccount1", config.cfAccount1.trim())
             put("cfToken1", config.cfToken1.trim())
             put("cfAccount2", config.cfAccount2.trim())
@@ -109,10 +158,22 @@ object AiKeyVault {
             val obj = JSONObject(plain)
             val modeName = obj.optString("mode", AiEngineMode.OFFLINE.name)
             val mode = runCatching { AiEngineMode.valueOf(modeName) }.getOrDefault(AiEngineMode.OFFLINE)
+
+            val parsedKeys = mutableListOf<String>()
+            val arr = obj.optJSONArray("geminiKeys")
+            if (arr != null && arr.length() > 0) {
+                for (i in 0 until arr.length()) {
+                    parsedKeys.add(arr.optString(i, ""))
+                }
+            } else {
+                // Migrasi otomatis dari format lama 2 slot
+                parsedKeys.add(obj.optString("geminiKey1", ""))
+                parsedKeys.add(obj.optString("geminiKey2", ""))
+            }
+
             AiKeyConfig(
                 mode = mode,
-                geminiKey1 = obj.optString("geminiKey1", ""),
-                geminiKey2 = obj.optString("geminiKey2", ""),
+                geminiKeys = AiKeyConfig.normalizeGeminiSlots(parsedKeys),
                 cfAccount1 = obj.optString("cfAccount1", ""),
                 cfToken1 = obj.optString("cfToken1", ""),
                 cfAccount2 = obj.optString("cfAccount2", ""),

@@ -38,13 +38,20 @@ class OnnxInpainter(private val context: Context) {
     var activeBackend: String = "Telea Fallback"
         private set
 
+    var lastFallbackToastMessage: String? = null
+        private set
+
     private enum class ModelKind { NONE, MIGAN, LAMA }
 
     companion object {
         private const val MIGAN_ASSET_PATH = "models/migan_pipeline_v2.onnx"
         private const val LAMA_ASSET_PATH = "models/lama_fp32.onnx"
         private const val MODEL_SIZE = 512
+        private const val CLOUDFLARE_SMALL_PATCH = 512
+        private const val CLOUDFLARE_LARGE_PATCH = 768
+        private const val CLOUDFLARE_PAD_RATIO = 0.25f
         private const val PADDING_RATIO = 0.45f
+        private const val FEATHER_RADIUS_PX = 14
     }
 
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
@@ -103,8 +110,10 @@ class OnnxInpainter(private val context: Context) {
 
     /**
      * Menghapus objek di area [mask] (alpha > 32) dari [source].
-     * Jika mode Online aktif & kredensial Cloudflare tersedia, gunakan Cloudflare Workers AI
-     * (`@cf/runwayml/stable-diffusion-v1-5-inpainting`), dan fallback otomatis ke MI-GAN v2 offline.
+     * Mode Online: Smart Crop persegi (512×512 atau 768×768 untuk area besar) dengan padding 25%,
+     * kirim ke Cloudflare FLUX.2 Klein (`flux-2-klein-4b` standar, `flux-2-klein-9b` regenerasi),
+     * resize kembali ke dimensi crop asli, lalu feathered blend 14px.
+     * Jika kedua akun Cloudflare gagal/habis kuota, otomatis fallback ke MI-GAN v2 offline.
      */
     suspend fun eraseObject(
         source: Bitmap,
@@ -112,94 +121,144 @@ class OnnxInpainter(private val context: Context) {
         variationSeed: Int = 0,
         useOnline: Boolean = false,
         cloudflareSlots: List<CloudflareCredentials> = emptyList(),
-        inpaintPrompt: String = ""
+        isRegenerate: Boolean = false,
+        inpaintPrompt: String = CloudAiClient.FLUX_ERASE_PROMPT
     ): Bitmap = withContext(Dispatchers.Default) {
+        lastFallbackToastMessage = null
         val dilatedMask = dilateMask(mask, radius = 4)
         val bounds = findMaskBounds(dilatedMask) ?: run {
-            dilatedMask.recycle()
+            if (!dilatedMask.isRecycled) dilatedMask.recycle()
             return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
         }
 
-        val padRatio = PADDING_RATIO + (variationSeed % 4) * 0.10f
         val bw = bounds.width().coerceAtLeast(32)
         val bh = bounds.height().coerceAtLeast(32)
-        val padX = (bw * padRatio).toInt().coerceAtLeast(32)
-        val padY = (bh * padRatio).toInt().coerceAtLeast(32)
-        val cropSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(160)
-        val jitterX = if (variationSeed > 0) ((variationSeed % 3) - 1) * (padX / 5) else 0
-        val jitterY = if (variationSeed > 0) (((variationSeed / 2) % 3) - 1) * (padY / 5) else 0
+        val tryOnline = useOnline && cloudflareSlots.any { it.isValid } && CloudAiClient.isNetworkConnected(context)
+
+        // Smart Crop persegi 25% padding untuk Cloudflare agar irit Neurons & tetap tajam
+        val padRatio = if (tryOnline) CLOUDFLARE_PAD_RATIO else (PADDING_RATIO + (variationSeed % 4) * 0.10f)
+        val padX = (bw * padRatio).toInt().coerceAtLeast(24)
+        val padY = (bh * padRatio).toInt().coerceAtLeast(24)
+        val cropSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(if (tryOnline) 256 else 160)
+        val jitterX = if (!tryOnline && variationSeed > 0) ((variationSeed % 3) - 1) * (padX / 5) else 0
+        val jitterY = if (!tryOnline && variationSeed > 0) (((variationSeed / 2) % 3) - 1) * (padY / 5) else 0
         val cx = bounds.centerX() + jitterX
         val cy = bounds.centerY() + jitterY
 
-        val left = (cx - cropSide / 2).coerceIn(0, (source.width - 1).coerceAtLeast(0))
-        val top = (cy - cropSide / 2).coerceIn(0, (source.height - 1).coerceAtLeast(0))
-        val right = min(source.width, left + cropSide)
-        val bottom = min(source.height, top + cropSide)
-        val actualW = (right - left).coerceAtLeast(1)
-        val actualH = (bottom - top).coerceAtLeast(1)
+        val maxSideClamped = min(cropSide, max(source.width, source.height))
+        val actualW = min(maxSideClamped, source.width).coerceAtLeast(1)
+        val actualH = min(maxSideClamped, source.height).coerceAtLeast(1)
+        val left = (cx - actualW / 2).coerceIn(0, (source.width - actualW).coerceAtLeast(0))
+        val top = (cy - actualH / 2).coerceIn(0, (source.height - actualH).coerceAtLeast(0))
 
-        val srcCrop = Bitmap.createBitmap(source, left, top, actualW, actualH)
-        val maskCrop = Bitmap.createBitmap(dilatedMask, left, top, actualW, actualH)
+        var srcCrop: Bitmap? = null
+        var maskCrop: Bitmap? = null
+        var highlightedForCloud: Bitmap? = null
+        var inpaintedCrop: Bitmap? = null
+        var featheredMask: Bitmap? = null
+        var blendedPatch: Bitmap? = null
 
-        var cloudPatch: Bitmap? = null
-        if (useOnline && cloudflareSlots.any { it.isValid } && CloudAiClient.isNetworkConnected(context)) {
-            val cloudRes = CloudAiClient.inpaintWithCloudflare(
-                patchBitmap = srcCrop,
-                maskBitmap = maskCrop,
-                prompt = inpaintPrompt,
-                variationSeed = variationSeed,
-                cloudflareSlots = cloudflareSlots
-            )
-            if (cloudRes.value != null) {
-                cloudPatch = cloudRes.value
-                activeBackend = "Cloudflare AI Online (Slot #${cloudRes.usedSlot})"
-            }
-        }
+        try {
+            srcCrop = Bitmap.createBitmap(source, left, top, actualW, actualH)
+            maskCrop = Bitmap.createBitmap(dilatedMask, left, top, actualW, actualH)
 
-        val inpaintedCrop: Bitmap = cloudPatch ?: run {
-            val hasOnnx = initialize() && ortSession != null && ortEnv != null
-            if (hasOnnx) {
-                activeBackend = when (modelKind) {
-                    ModelKind.MIGAN -> "MI-GAN AI Offline (XNNPACK)"
-                    ModelKind.LAMA -> "LaMa AI Offline (XNNPACK)"
-                    ModelKind.NONE -> "Telea Fallback"
+            var cloudPatch: Bitmap? = null
+            if (tryOnline) {
+                val targetCloudSize = if (max(bw, bh) > 384) CLOUDFLARE_LARGE_PATCH else CLOUDFLARE_SMALL_PATCH
+                highlightedForCloud = buildHighlightedCloudPatch(srcCrop, maskCrop, targetCloudSize)
+                val cloudRes = CloudAiClient.inpaintWithCloudflareFlux(
+                    highlightedCrop = highlightedForCloud,
+                    cloudflareSlots = cloudflareSlots,
+                    isRegenerate = isRegenerate,
+                    prompt = inpaintPrompt
+                )
+                if (cloudRes.value != null) {
+                    cloudPatch = cloudRes.value
+                    val shortModel = if (isRegenerate) "FLUX.2 9B" else "FLUX.2 4B"
+                    activeBackend = "Cloudflare $shortModel (Akun #${cloudRes.usedSlot}/2)"
+                } else {
+                    val reason = cloudRes.errorNote?.take(72) ?: "kuota/koneksi gagal"
+                    lastFallbackToastMessage = "Cloudflare gagal ($reason) — dialihkan ke MI-GAN v2 offline"
                 }
-                runCatching {
-                    when (modelKind) {
-                        ModelKind.MIGAN -> runMiganInference(srcCrop, maskCrop)
-                        ModelKind.LAMA -> runLamaInference(srcCrop, maskCrop)
-                        ModelKind.NONE -> TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+            } else if (useOnline && cloudflareSlots.none { it.isValid }) {
+                lastFallbackToastMessage = "Akun Cloudflare belum diisi — memakai MI-GAN v2 offline"
+            } else if (useOnline) {
+                lastFallbackToastMessage = "Tidak ada koneksi internet — memakai MI-GAN v2 offline"
+            }
+
+            inpaintedCrop = cloudPatch ?: run {
+                val hasOnnx = initialize() && ortSession != null && ortEnv != null
+                if (hasOnnx) {
+                    activeBackend = when (modelKind) {
+                        ModelKind.MIGAN -> "MI-GAN AI Offline (XNNPACK)"
+                        ModelKind.LAMA -> "LaMa AI Offline (XNNPACK)"
+                        ModelKind.NONE -> "Telea Fallback"
                     }
-                }.getOrElse {
+                    runCatching {
+                        when (modelKind) {
+                            ModelKind.MIGAN -> runMiganInference(srcCrop, maskCrop)
+                            ModelKind.LAMA -> runLamaInference(srcCrop, maskCrop)
+                            ModelKind.NONE -> TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+                        }
+                    }.getOrElse {
+                        activeBackend = "Telea Fallback"
+                        TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
+                    }
+                } else {
                     activeBackend = "Telea Fallback"
                     TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
                 }
-            } else {
-                activeBackend = "Telea Fallback"
-                TeleaInpainter.inpaint(srcCrop, maskCrop, seed = variationSeed)
             }
+
+            // Tempel hasil ke resolusi asli dengan feathered Gaussian/Blur edge blending 14px
+            val result = source.copy(Bitmap.Config.ARGB_8888, true)
+            featheredMask = featherMask(maskCrop, radius = FEATHER_RADIUS_PX)
+            blendedPatch = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888)
+            val patchCanvas = Canvas(blendedPatch)
+            patchCanvas.drawBitmap(inpaintedCrop, null, Rect(0, 0, actualW, actualH), Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+            val xferPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            }
+            patchCanvas.drawBitmap(featheredMask, 0f, 0f, xferPaint)
+
+            val resultCanvas = Canvas(result)
+            resultCanvas.drawBitmap(blendedPatch, left.toFloat(), top.toFloat(), null)
+            return@withContext result
+        } catch (_: OutOfMemoryError) {
+            activeBackend = "Telea Fallback (OOM)"
+            lastFallbackToastMessage = "Memori penuh saat memproses AI — memakai fallback cepat"
+            return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
+        } finally {
+            if (!dilatedMask.isRecycled && dilatedMask !== mask) dilatedMask.recycle()
+            srcCrop?.takeIf { it !== source && !it.isRecycled }?.recycle()
+            maskCrop?.takeIf { it !== dilatedMask && it !== mask && !it.isRecycled }?.recycle()
+            highlightedForCloud?.takeIf { it !== srcCrop && it !== source && !it.isRecycled }?.recycle()
+            inpaintedCrop?.takeIf { it !== srcCrop && it !== source && !it.isRecycled }?.recycle()
+            featheredMask?.takeIf { it !== maskCrop && it !== dilatedMask && !it.isRecycled }?.recycle()
+            blendedPatch?.takeIf { !it.isRecycled }?.recycle()
         }
+    }
 
-        val result = source.copy(Bitmap.Config.ARGB_8888, true)
-        val featheredMask = featherMask(maskCrop, radius = 6)
-        val blendedPatch = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888)
-        val patchCanvas = Canvas(blendedPatch)
-        patchCanvas.drawBitmap(inpaintedCrop, null, Rect(0, 0, actualW, actualH), Paint(Paint.FILTER_BITMAP_FLAG))
-        val xferPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    /**
+     * Membuat potongan persegi 512×512 / 768×768 dengan sorotan visual mask semi-transparan
+     * agar FLUX.2 Klein mengenali tepat objek yang harus dihapus.
+     */
+    private fun buildHighlightedCloudPatch(srcCrop: Bitmap, maskCrop: Bitmap, targetSize: Int): Bitmap {
+        val scaledSrc = Bitmap.createScaledBitmap(srcCrop, targetSize, targetSize, true)
+        val scaledMask = Bitmap.createScaledBitmap(maskCrop, targetSize, targetSize, true)
+        val out = scaledSrc.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(out)
+        val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(135, 255, 64, 129)
+            colorFilter = android.graphics.PorterDuffColorFilter(
+                Color.argb(135, 255, 64, 129),
+                PorterDuff.Mode.SRC_IN
+            )
         }
-        patchCanvas.drawBitmap(featheredMask, 0f, 0f, xferPaint)
-
-        val resultCanvas = Canvas(result)
-        resultCanvas.drawBitmap(blendedPatch, left.toFloat(), top.toFloat(), null)
-
-        dilatedMask.recycle()
-        srcCrop.recycle()
-        maskCrop.recycle()
-        inpaintedCrop.recycle()
-        featheredMask.recycle()
-        blendedPatch.recycle()
-        result
+        canvas.drawBitmap(scaledMask, 0f, 0f, tintPaint)
+        if (!scaledSrc.isRecycled && scaledSrc !== out && scaledSrc !== srcCrop) scaledSrc.recycle()
+        if (!scaledMask.isRecycled && scaledMask !== maskCrop) scaledMask.recycle()
+        return out
     }
 
     /**

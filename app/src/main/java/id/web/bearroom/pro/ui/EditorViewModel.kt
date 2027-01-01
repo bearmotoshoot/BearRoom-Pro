@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
@@ -47,6 +48,8 @@ import id.web.bearroom.pro.data.WorkspaceSortBy
 import id.web.bearroom.pro.engine.BatchExportController
 import id.web.bearroom.pro.engine.BatchExportManager
 import id.web.bearroom.pro.engine.BatchExportService
+import id.web.bearroom.pro.engine.CloudAiClient
+import id.web.bearroom.pro.engine.CloudAiDiagnostics
 import id.web.bearroom.pro.engine.CrashRecoveryHandler
 import id.web.bearroom.pro.engine.CubeLut
 import id.web.bearroom.pro.engine.CubeLutParser
@@ -209,6 +212,7 @@ data class EditorUiState(
     val inpaintBackend: String = "MI-GAN AI",
     val segmentBackend: String = "YOLOv8n-Seg AI",
     val aiConfig: AiKeyConfig = AiKeyConfig(),
+    val aiDiagnostics: CloudAiDiagnostics = CloudAiDiagnostics(),
     val smartMaskQuery: String = ""
 ) {
     val activePhoto: PhotoItem? get() = photos.getOrNull(activeIndex)
@@ -312,8 +316,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     lastEditedPhotoId = it.lastEditedPhotoId ?: snapshot.lastEditedPhotoId,
                     lastEditedPhotoName = it.lastEditedPhotoName ?: snapshot.lastEditedPhotoName,
                     aiConfig = loadedAi,
-                    inpaintBackend = if (loadedAi.mode == AiEngineMode.ONLINE && loadedAi.activeCloudflareSlots().isNotEmpty()) "Cloudflare AI Online" else inpainter.activeBackend,
-                    segmentBackend = if (loadedAi.mode == AiEngineMode.ONLINE && loadedAi.activeGeminiKeys().isNotEmpty()) "Gemini 3.5 Flash Lite" else segmenter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(loadedAi),
+                    inpaintBackend = if (loadedAi.mode == AiEngineMode.ONLINE && loadedAi.activeCloudflareSlots().isNotEmpty()) "FLUX.2 Klein Online" else inpainter.activeBackend,
+                    segmentBackend = if (loadedAi.mode == AiEngineMode.ONLINE && loadedAi.indexedGeminiKeys().isNotEmpty()) "Gemini 3.5 Flash Lite" else segmenter.activeBackend,
                     statusMessage = if (crashNote != null) "Draft dipulihkan otomatis setelah penutupan mendadak" else it.statusMessage
                 )
             }
@@ -1298,7 +1303,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     tapX = tapX,
                     tapY = tapY,
                     useOnline = useOnline,
-                    geminiKeys = cfg.activeGeminiKeys()
+                    geminiKeys = cfg.indexedGeminiKeys()
                 )
             }
             val bounds = maskBmp?.let { computeNormalizedMaskBounds(it) }
@@ -1333,6 +1338,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     isSegmenting = false,
                     segmentBackend = segmenter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                     activeMaskIndex = it.activeEdit.masks.lastIndex,
                     statusMessage = "${if (op == MaskOperation.SUBTRACT) "Dikecualikan" else "Masking dibuat"}: ${type.label} (${segmenter.activeBackend})"
                 )
@@ -1349,7 +1355,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val query = rawQuery.trim()
         if (query.isEmpty()) return
         val cfg = _uiState.value.aiConfig
-        val keys = cfg.activeGeminiKeys()
+        val keys = cfg.indexedGeminiKeys()
         if (keys.isEmpty()) {
             _uiState.update {
                 it.copy(
@@ -1369,6 +1375,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         isSegmenting = false,
+                        aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                         statusMessage = "Objek '$query' tidak ditemukan atau jaringan tidak tersedia"
                     )
                 }
@@ -1405,8 +1412,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     isSegmenting = false,
                     smartMaskQuery = "",
                     segmentBackend = segmenter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                     activeMaskIndex = it.activeEdit.masks.lastIndex,
-                    statusMessage = "Smart Finder: '$query' berhasil di-mask"
+                    statusMessage = "Smart Finder: '$query' berhasil di-mask (${segmenter.activeBackend})"
                 )
             }
             rebuildAndPersistMaskAtlas()
@@ -1436,7 +1444,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 source = bmp,
                 type = subjType,
                 useOnline = useOnline,
-                geminiKeys = cfg.activeGeminiKeys()
+                geminiKeys = cfg.indexedGeminiKeys()
             )
             val sw = minOf(640, bmp.width).coerceAtLeast(64)
             val sh = (sw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
@@ -1461,6 +1469,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isSegmenting = false,
                         segmentBackend = segmenter.activeBackend,
+                        aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                         subjectMaskBitmap = subjBmp,
                         statusMessage = "Fokus subjek otomatis aktif (${segmenter.activeBackend})"
                     )
@@ -1822,13 +1831,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 aiConfig = config,
-                inpaintBackend = if (config.mode == AiEngineMode.ONLINE && config.activeCloudflareSlots().isNotEmpty()) "Cloudflare AI Online" else inpainter.activeBackend,
-                segmentBackend = if (config.mode == AiEngineMode.ONLINE && config.activeGeminiKeys().isNotEmpty()) "Gemini 3.5 Flash Lite" else segmenter.activeBackend
+                aiDiagnostics = CloudAiClient.getDiagnostics(config),
+                inpaintBackend = if (config.mode == AiEngineMode.ONLINE && config.activeCloudflareSlots().isNotEmpty()) "FLUX.2 Klein Online" else inpainter.activeBackend,
+                segmentBackend = if (config.mode == AiEngineMode.ONLINE && config.indexedGeminiKeys().isNotEmpty()) "Gemini 3.5 Flash Lite" else segmenter.activeBackend
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
             AiKeyVault.save(getApplication(), config)
         }
+    }
+
+    fun resetAiCooldowns() {
+        CloudAiClient.clearDiagnostics()
+        val cfg = _uiState.value.aiConfig
+        _uiState.update {
+            it.copy(
+                aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
+                statusMessage = "Cooldown & log error AI online direset"
+            )
+        }
+    }
+
+    private fun showFallbackToastIfNeeded() {
+        val msg = inpainter.lastFallbackToastMessage ?: return
+        Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
     }
 
     fun setAiMode(mode: AiEngineMode) {
@@ -2083,10 +2109,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.value.activePhoto?.let { p ->
                 withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
             }
+            showFallbackToastIfNeeded()
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
                     inpaintBackend = inpainter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                     isInpainting = false,
                     activeEraseBounds = null,
                     canUndoErase = eraseUndoStack.isNotEmpty(),
@@ -2123,13 +2151,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 tapX = normX,
                 tapY = normY,
                 useOnline = useOnline,
-                geminiKeys = cfg.activeGeminiKeys()
+                geminiKeys = cfg.indexedGeminiKeys()
             )
             val bounds = computeNormalizedMaskBounds(mask)
             if (bounds == null) {
                 mask.recycle()
                 _uiState.update {
-                    it.copy(isInpainting = false, activeEraseBounds = null, statusMessage = "Objek tidak terdeteksi di titik ketukan")
+                    it.copy(
+                        isInpainting = false,
+                        aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
+                        activeEraseBounds = null,
+                        statusMessage = "Objek tidak terdeteksi di titik ketukan"
+                    )
                 }
                 return@launch
             }
@@ -2152,11 +2185,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.value.activePhoto?.let { p ->
                 withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
             }
+            showFallbackToastIfNeeded()
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
                     inpaintBackend = inpainter.activeBackend,
                     segmentBackend = segmenter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                     isInpainting = false,
                     activeEraseBounds = null,
                     canUndoErase = eraseUndoStack.isNotEmpty(),
@@ -2214,15 +2249,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 mask = mask,
                 variationSeed = nextSeed,
                 useOnline = useOnline,
-                cloudflareSlots = cfg.activeCloudflareSlots()
+                cloudflareSlots = cfg.activeCloudflareSlots(),
+                isRegenerate = true
             )
             _uiState.value.activePhoto?.let { p ->
                 withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
             }
+            showFallbackToastIfNeeded()
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
                     inpaintBackend = inpainter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                     isInpainting = false,
                     activeEraseBounds = null,
                     statusMessage = "Tambalan diregenerasi #$nextSeed (${inpainter.activeBackend})"
@@ -2240,13 +2278,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val distractionMask = segmenter.detectDistractions(
                 source = src,
                 useOnline = useOnline,
-                geminiKeys = cfg.activeGeminiKeys()
+                geminiKeys = cfg.indexedGeminiKeys()
             )
             val bounds = computeNormalizedMaskBounds(distractionMask)
             if (bounds == null) {
                 distractionMask.recycle()
                 _uiState.update {
-                    it.copy(isInpainting = false, statusMessage = "Tidak ada objek pengganggu terdeteksi")
+                    it.copy(
+                        isInpainting = false,
+                        aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
+                        statusMessage = "Tidak ada objek pengganggu terdeteksi"
+                    )
                 }
                 return@launch
             }
@@ -2268,11 +2310,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.value.activePhoto?.let { p ->
                 withContext(Dispatchers.IO) { persistInpaintedBitmap(p.id, result) }
             }
+            showFallbackToastIfNeeded()
             _uiState.update {
                 it.copy(
                     currentBitmap = result,
                     inpaintBackend = inpainter.activeBackend,
                     segmentBackend = segmenter.activeBackend,
+                    aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
                     isInpainting = false,
                     activeEraseBounds = null,
                     canUndoErase = eraseUndoStack.isNotEmpty(),

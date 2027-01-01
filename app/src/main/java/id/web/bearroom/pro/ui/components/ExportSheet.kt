@@ -379,7 +379,7 @@ fun ExportSheet(
             ) {
                 Text(
                     text = if (isBatchMode) "Mulai $batchLabel ($photoCount Foto)" else "Simpan Foto Master",
-                    color = BearColors.Background,
+                    color = Color.White,
                     fontWeight = FontWeight.Bold
                 )
             }

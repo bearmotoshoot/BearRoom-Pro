@@ -3,21 +3,25 @@ package id.web.bearroom.pro.engine
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Base64
+import id.web.bearroom.pro.data.AiKeyConfig
 import id.web.bearroom.pro.data.CloudflareCredentials
+import id.web.bearroom.pro.data.IndexedApiKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
-import java.io.OutputStreamWriter
+import java.io.DataOutputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class NormalizedBox(
     val ymin: Float,
@@ -30,19 +34,66 @@ data class NormalizedBox(
 data class CloudAiResult<T>(
     val value: T? = null,
     val usedSlot: Int = 0,
-    val errorNote: String? = null
+    val modelUsed: String = "",
+    val errorNote: String? = null,
+    val httpCode: Int? = null
 )
 
+data class CloudAiDiagnostics(
+    val activeGeminiSlot: Int = 0,
+    val totalGeminiConfigured: Int = 0,
+    val geminiCooldownCount: Int = 0,
+    val lastGeminiError: String? = null,
+    val activeCloudflareSlot: Int = 0,
+    val totalCloudflareConfigured: Int = 0,
+    val lastCloudflareModel: String = "",
+    val lastCloudflareError: String? = null
+) {
+    val geminiStatusText: String
+        get() = when {
+            totalGeminiConfigured == 0 -> "Gemini: Belum ada key diisi (0/11)"
+            activeGeminiSlot > 0 -> "Gemini Key #$activeGeminiSlot/${AiKeyConfig.GEMINI_SLOT_COUNT} Aktif"
+            else -> "Gemini: $totalGeminiConfigured/${AiKeyConfig.GEMINI_SLOT_COUNT} key siap"
+        }
+
+    val cloudflareStatusText: String
+        get() = when {
+            totalCloudflareConfigured == 0 -> "Cloudflare: Belum ada akun diisi (0/2)"
+            activeCloudflareSlot > 0 -> "Cloudflare Akun #$activeCloudflareSlot/${AiKeyConfig.CLOUDFLARE_SLOT_COUNT} Aktif"
+            else -> "Cloudflare: $totalCloudflareConfigured/${AiKeyConfig.CLOUDFLARE_SLOT_COUNT} akun siap"
+        }
+}
+
 /**
- * Klien Cloud AI resmi:
- * 1. Gemini 3.5 Flash Lite (`gemini-3.5-flash-lite`) untuk Smart Object Finder & Masking presisi.
- * 2. Cloudflare Workers AI (`@cf/runwayml/stable-diffusion-v1-5-inpainting`) untuk Hapus Objek Generatif & Regenerasi.
- * Mendukung rotasi otomatis antar 2 slot API Key jika Slot #1 limit (429) atau gagal autentikasi.
+ * Klien Cloud AI resmi BearRoom Pro:
+ * 1. Gemini 3.5 Flash Lite (`gemini-3.5-flash-lite`) untuk Smart Object Finder & Masking presisi
+ *    dengan input gambar terkompresi maks 768px, rotasi Round-Robin 11 slot key, dan cooldown 60 detik.
+ * 2. Cloudflare Workers AI FLUX.2 Klein (`multipart/form-data`, `steps=4` terkunci):
+ *    - Hapus AI standar: `@cf/black-forest-labs/flux-2-klein-4b`
+ *    - Regenerasi kualitas tinggi: `@cf/black-forest-labs/flux-2-klein-9b`
+ *    dengan auto-failover antara Akun #1 dan Akun #2.
  */
 object CloudAiClient {
 
-    private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
-    private const val CLOUDFLARE_INPAINT_MODEL = "@cf/runwayml/stable-diffusion-v1-5-inpainting"
+    const val GEMINI_MODEL = "gemini-3.5-flash-lite"
+    const val CLOUDFLARE_MODEL_FAST = "@cf/black-forest-labs/flux-2-klein-4b"
+    const val CLOUDFLARE_MODEL_QUALITY = "@cf/black-forest-labs/flux-2-klein-9b"
+    const val FLUX_ERASE_PROMPT =
+        "Remove the highlighted/masked object completely and seamlessly reconstruct the natural background texture, lighting, and lines without leaving artifacts."
+    private const val FLUX_LOCKED_STEPS = "4"
+    private const val GEMINI_MAX_SIDE_PX = 768
+    private const val GEMINI_COOLDOWN_MS = 60_000L
+    private const val CLOUDFLARE_COOLDOWN_MS = 60_000L
+
+    private val geminiRoundRobinCursor = AtomicInteger(0)
+    private val geminiCooldownUntil = ConcurrentHashMap<Int, Long>()
+    private val cloudflareCooldownUntil = ConcurrentHashMap<Int, Long>()
+
+    @Volatile private var lastActiveGeminiSlot: Int = 0
+    @Volatile private var lastGeminiError: String? = null
+    @Volatile private var lastActiveCloudflareSlot: Int = 0
+    @Volatile private var lastCloudflareModel: String = ""
+    @Volatile private var lastCloudflareError: String? = null
 
     fun isNetworkConnected(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -51,28 +102,95 @@ object CloudAiClient {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    fun getDiagnostics(config: AiKeyConfig): CloudAiDiagnostics {
+        val now = System.currentTimeMillis()
+        val gSlots = config.indexedGeminiKeys()
+        val cSlots = config.activeCloudflareSlots()
+        val cooldowns = gSlots.count { (geminiCooldownUntil[it.slotNumber] ?: 0L) > now }
+        return CloudAiDiagnostics(
+            activeGeminiSlot = lastActiveGeminiSlot.takeIf { slot -> gSlots.any { it.slotNumber == slot } }
+                ?: gSlots.firstOrNull()?.slotNumber ?: 0,
+            totalGeminiConfigured = gSlots.size,
+            geminiCooldownCount = cooldowns,
+            lastGeminiError = lastGeminiError,
+            activeCloudflareSlot = lastActiveCloudflareSlot.takeIf { slot -> cSlots.any { it.slotNumber == slot } }
+                ?: cSlots.firstOrNull()?.slotNumber ?: 0,
+            totalCloudflareConfigured = cSlots.size,
+            lastCloudflareModel = lastCloudflareModel,
+            lastCloudflareError = lastCloudflareError
+        )
+    }
+
+    fun clearDiagnostics() {
+        geminiCooldownUntil.clear()
+        cloudflareCooldownUntil.clear()
+        lastGeminiError = null
+        lastCloudflareError = null
+    }
+
+    private fun describeHttpError(code: Int, body: String): String {
+        val label = when (code) {
+            400 -> "400 Bad Request"
+            401 -> "401 Unauthorized"
+            403 -> "403 Forbidden"
+            404 -> "404 Not Found"
+            408 -> "408 Request Timeout"
+            410 -> "410 Gone (Model pensiun)"
+            413 -> "413 Payload Too Large"
+            429 -> "429 Rate Limit / Kuota habis"
+            in 500..599 -> "$code Server Error"
+            else -> "HTTP $code"
+        }
+        val detail = extractErrorMessage(body)
+        return if (detail.isNotBlank()) "$label · ${detail.take(80)}" else label
+    }
+
+    private fun extractErrorMessage(raw: String): String {
+        if (raw.isBlank()) return ""
+        return runCatching {
+            val obj = JSONObject(raw)
+            obj.optJSONObject("error")?.optString("message")
+                ?.takeIf { it.isNotBlank() }
+                ?: obj.optJSONArray("errors")?.optJSONObject(0)?.optString("message")
+                ?: ""
+        }.getOrDefault("")
+    }
+
     /**
-     * Meminta `gemini-3.5-flash-lite` mendeteksi bounding box ternormalisasi [ymin, xmin, ymax, xmax] (0..1000)
-     * untuk query objek atau titik ketukan.
+     * Meminta `gemini-3.5-flash-lite` mendeteksi bounding box ternormalisasi [ymin, xmin, ymax, xmax] (0..1000).
+     * Gambar otomatis dikompres ke maks 768px dengan rotasi round-robin 11 key + cooldown 60 detik.
      */
     suspend fun detectObjectsWithGemini(
         source: Bitmap,
         targetDescription: String,
-        geminiKeys: List<String>,
+        geminiKeys: List<IndexedApiKey>,
         tapX: Float? = null,
         tapY: Float? = null
     ): CloudAiResult<List<NormalizedBox>> = withContext(Dispatchers.IO) {
-        val keys = geminiKeys.map { it.trim() }.filter { it.isNotEmpty() }
-        if (keys.isEmpty()) {
-            return@withContext CloudAiResult(errorNote = "API Key Gemini belum diisi di Pengaturan")
+        val validSlots = geminiKeys.filter { it.value.isNotBlank() }
+        if (validSlots.isEmpty()) {
+            val err = "API Key Gemini belum diisi di Pengaturan"
+            lastGeminiError = err
+            return@withContext CloudAiResult(errorNote = err)
         }
 
-        val scaled = scaleMaxSide(source, 1024)
-        val jpegB64 = ByteArrayOutputStream().use { baos ->
-            scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
-            Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        val jpegB64 = try {
+            val scaled = scaleMaxSide(source, GEMINI_MAX_SIDE_PX)
+            val encoded = ByteArrayOutputStream().use { baos ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            }
+            if (scaled !== source && !scaled.isRecycled) scaled.recycle()
+            encoded
+        } catch (oom: OutOfMemoryError) {
+            val err = "OOM saat mengompres gambar untuk Gemini"
+            lastGeminiError = err
+            return@withContext CloudAiResult(errorNote = err)
+        } catch (t: Throwable) {
+            val err = "Gagal menyiapkan gambar: ${t.message ?: "error"}"
+            lastGeminiError = err
+            return@withContext CloudAiResult(errorNote = err)
         }
-        if (scaled !== source) scaled.recycle()
 
         val tapHint = if (tapX != null && tapY != null) {
             val ty = (tapY * 1000f).toInt().coerceIn(0, 1000)
@@ -104,18 +222,27 @@ object CloudAiClient {
             })
         }.toString()
 
-        var lastError = "Gagal menghubungi Gemini"
-        for ((idx, key) in keys.withIndex()) {
+        val now = System.currentTimeMillis()
+        val startOffset = (geminiRoundRobinCursor.getAndIncrement() and Int.MAX_VALUE) % validSlots.size
+        val ordered = List(validSlots.size) { i -> validSlots[(startOffset + i) % validSlots.size] }
+        val nonCooldown = ordered.filter { (geminiCooldownUntil[it.slotNumber] ?: 0L) <= now }
+        // Jika semua key sedang cooldown, tetap coba berurutan sebagai upaya terakhir
+        val attemptOrder = if (nonCooldown.isNotEmpty()) nonCooldown else ordered
+
+        var lastErr = "Semua API Key Gemini sedang tidak tersedia"
+        var lastCode: Int? = null
+
+        for (slot in attemptOrder) {
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent")
             var conn: HttpURLConnection? = null
             try {
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 12_000
-                    readTimeout = 20_000
+                    connectTimeout = 10_000
+                    readTimeout = 18_000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    setRequestProperty("x-goog-api-key", key)
+                    setRequestProperty("x-goog-api-key", slot.value.trim())
                 }
                 conn.outputStream.use { os ->
                     os.write(bodyJson.toByteArray(StandardCharsets.UTF_8))
@@ -123,19 +250,47 @@ object CloudAiClient {
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val respText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+
                 if (code !in 200..299) {
-                    lastError = "Gemini Slot #${idx + 1} HTTP $code"
+                    lastCode = code
+                    lastErr = "Key #${slot.slotNumber}: ${describeHttpError(code, respText)}"
+                    lastGeminiError = lastErr
+                    if (code == 429 || code == 403 || code == 408 || code in 500..599) {
+                        geminiCooldownUntil[slot.slotNumber] = System.currentTimeMillis() + GEMINI_COOLDOWN_MS
+                    }
                     continue
                 }
+
                 val boxes = parseGeminiBoxesResponse(respText)
-                return@withContext CloudAiResult(value = boxes, usedSlot = idx + 1)
+                lastActiveGeminiSlot = slot.slotNumber
+                geminiCooldownUntil.remove(slot.slotNumber)
+                lastGeminiError = null
+                // Geser kursor ke slot berikutnya untuk rotasi round-robin merata
+                val idxInValid = validSlots.indexOfFirst { it.slotNumber == slot.slotNumber }
+                if (idxInValid >= 0) {
+                    geminiRoundRobinCursor.set((idxInValid + 1) % validSlots.size)
+                }
+                return@withContext CloudAiResult(
+                    value = boxes,
+                    usedSlot = slot.slotNumber,
+                    modelUsed = GEMINI_MODEL
+                )
+            } catch (_: SocketTimeoutException) {
+                geminiCooldownUntil[slot.slotNumber] = System.currentTimeMillis() + GEMINI_COOLDOWN_MS
+                lastErr = "Key #${slot.slotNumber}: Timeout (cooldown 60d)"
+                lastGeminiError = lastErr
             } catch (t: Throwable) {
-                lastError = "Gemini Slot #${idx + 1}: ${t.message ?: "error jaringan"}"
+                val msg = t.message.orEmpty()
+                if (msg.contains("quota", ignoreCase = true) || msg.contains("rate", ignoreCase = true)) {
+                    geminiCooldownUntil[slot.slotNumber] = System.currentTimeMillis() + GEMINI_COOLDOWN_MS
+                }
+                lastErr = "Key #${slot.slotNumber}: ${msg.ifBlank { "error jaringan" }}"
+                lastGeminiError = lastErr
             } finally {
                 conn?.disconnect()
             }
         }
-        CloudAiResult(errorNote = lastError)
+        CloudAiResult(errorNote = lastErr, httpCode = lastCode, modelUsed = GEMINI_MODEL)
     }
 
     private fun parseGeminiBoxesResponse(responseJson: String): List<NormalizedBox> {
@@ -181,106 +336,163 @@ object CloudAiClient {
     }
 
     /**
-     * Menghapus & meregenerasi area mask menggunakan Cloudflare Workers AI
-     * (`@cf/runwayml/stable-diffusion-v1-5-inpainting`).
-     * [patchBitmap] & [maskBitmap] akan diskalakan ke 512x512 sebelum diunggah.
+     * Menghapus & meregenerasi area mask menggunakan Cloudflare Workers AI FLUX.2 Klein
+     * melalui `multipart/form-data` ke `https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/{MODEL_ID}`.
+     * - Hapus standar: `@cf/black-forest-labs/flux-2-klein-4b`
+     * - Regenerasi:    `@cf/black-forest-labs/flux-2-klein-9b`
+     * Field `steps` selalu dikunci ke `"4"`.
      */
-    suspend fun inpaintWithCloudflare(
-        patchBitmap: Bitmap,
-        maskBitmap: Bitmap,
-        prompt: String,
-        variationSeed: Int,
-        cloudflareSlots: List<CloudflareCredentials>
+    suspend fun inpaintWithCloudflareFlux(
+        highlightedCrop: Bitmap,
+        cloudflareSlots: List<CloudflareCredentials>,
+        isRegenerate: Boolean = false,
+        prompt: String = FLUX_ERASE_PROMPT
     ): CloudAiResult<Bitmap> = withContext(Dispatchers.IO) {
         val slots = cloudflareSlots.filter { it.isValid }
         if (slots.isEmpty()) {
-            return@withContext CloudAiResult(errorNote = "API Key Cloudflare belum diisi di Pengaturan")
+            val err = "API Key Cloudflare belum diisi di Pengaturan"
+            lastCloudflareError = err
+            return@withContext CloudAiResult(errorNote = err)
         }
 
-        val size = 512
-        val img512 = Bitmap.createScaledBitmap(patchBitmap, size, size, true)
-        val msk512 = Bitmap.createScaledBitmap(maskBitmap, size, size, true)
+        val modelId = if (isRegenerate) CLOUDFLARE_MODEL_QUALITY else CLOUDFLARE_MODEL_FAST
+        lastCloudflareModel = modelId
 
-        // Mask Cloudflare SD Inpainting: putih (255) = area dihapus/diganti, hitam (0) = dipertahankan
-        val mPx = IntArray(size * size)
-        msk512.getPixels(mPx, 0, size, 0, 0, size, size)
-        for (i in mPx.indices) {
-            val erase = Color.alpha(mPx[i]) > 32
-            mPx[i] = if (erase) Color.WHITE else Color.BLACK
+        val imgBytes = try {
+            ByteArrayOutputStream().use { baos ->
+                highlightedCrop.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                baos.toByteArray()
+            }
+        } catch (oom: OutOfMemoryError) {
+            val err = "OOM saat mengodekan PNG untuk Cloudflare FLUX.2"
+            lastCloudflareError = err
+            return@withContext CloudAiResult(errorNote = err, modelUsed = modelId)
         }
-        val bwMask = Bitmap.createBitmap(mPx, size, size, Bitmap.Config.ARGB_8888)
 
-        val imgBytes = ByteArrayOutputStream().use { baos ->
-            img512.compress(Bitmap.CompressFormat.JPEG, 92, baos)
-            baos.toByteArray()
-        }
-        val maskBytes = ByteArrayOutputStream().use { baos ->
-            bwMask.compress(Bitmap.CompressFormat.PNG, 100, baos)
-            baos.toByteArray()
-        }
-        img512.recycle()
-        msk512.recycle()
-        bwMask.recycle()
+        val safePrompt = prompt.ifBlank { FLUX_ERASE_PROMPT }
+        val now = System.currentTimeMillis()
+        val nonCooldown = slots.filter { (cloudflareCooldownUntil[it.slotNumber] ?: 0L) <= now }
+        val attemptOrder = if (nonCooldown.isNotEmpty()) nonCooldown else slots
 
-        val safePrompt = prompt.ifBlank {
-            "clean seamless natural background texture, realistic photography, matching lighting, no objects"
-        }
-        val seedVal = 104729 + variationSeed * 7919
+        var lastErr = "Gagal menghubungi Cloudflare Workers AI"
+        var lastCode: Int? = null
 
-        var lastError = "Gagal menghubungi Cloudflare AI"
-        for ((idx, slot) in slots.withIndex()) {
-            val endpoint = "https://api.cloudflare.com/client/v4/accounts/${slot.accountId}/ai/run/$CLOUDFLARE_INPAINT_MODEL"
+        for (slot in attemptOrder) {
+            val endpoint = "https://api.cloudflare.com/client/v4/accounts/${slot.accountId.trim()}/ai/run/$modelId"
+            val boundary = "----BearRoomFluxBoundary${UUID.randomUUID().toString().replace("-", "")}"
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 15_000
-                    readTimeout = 45_000
+                    readTimeout = 60_000
                     doOutput = true
-                    setRequestProperty("Authorization", "Bearer ${slot.apiToken}")
-                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Authorization", "Bearer ${slot.apiToken.trim()}")
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 }
 
-                // Stream uint8 integer JSON arrays langsung agar hemat RAM (hindari alokasi 150K object JSONArray)
-                BufferedWriter(OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8), 32_768).use { w ->
-                    w.write("{\"prompt\":")
-                    w.write(JSONObject.quote(safePrompt))
-                    w.write(",\"num_steps\":20,\"strength\":0.92,\"seed\":")
-                    w.write(seedVal.toString())
-                    w.write(",\"image\":[")
-                    writeUint8Array(w, imgBytes)
-                    w.write("],\"mask\":[")
-                    writeUint8Array(w, maskBytes)
-                    w.write("]}")
+                DataOutputStream(conn.outputStream).use { out ->
+                    writeFormField(out, boundary, "prompt", safePrompt)
+                    writeFormField(out, boundary, "steps", FLUX_LOCKED_STEPS)
+                    writeFileField(out, boundary, "input_image_0", "crop.png", "image/png", imgBytes)
+                    out.writeBytes("--$boundary--\r\n")
+                    out.flush()
                 }
 
                 val code = conn.responseCode
+                val contentType = conn.contentType.orEmpty().lowercase()
+
                 if (code !in 200..299) {
-                    lastError = "Cloudflare Slot #${idx + 1} HTTP $code"
+                    val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    lastCode = code
+                    lastErr = "Akun #${slot.slotNumber}: ${describeHttpError(code, errBody)}"
+                    lastCloudflareError = lastErr
+                    if (code == 429 || code == 403 || code == 408 || code in 500..599) {
+                        cloudflareCooldownUntil[slot.slotNumber] = System.currentTimeMillis() + CLOUDFLARE_COOLDOWN_MS
+                    }
                     continue
                 }
-                val bytes = conn.inputStream.use { it.readBytes() }
-                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                })
+
+                val rawBytes = conn.inputStream.use { it.readBytes() }
+                val decoded = decodeCloudflareImageResponse(rawBytes, contentType)
                 if (decoded != null) {
-                    return@withContext CloudAiResult(value = decoded, usedSlot = idx + 1)
+                    lastActiveCloudflareSlot = slot.slotNumber
+                    cloudflareCooldownUntil.remove(slot.slotNumber)
+                    lastCloudflareError = null
+                    return@withContext CloudAiResult(
+                        value = decoded,
+                        usedSlot = slot.slotNumber,
+                        modelUsed = modelId
+                    )
                 }
-                lastError = "Cloudflare Slot #${idx + 1}: respons gambar tidak valid"
+
+                lastErr = "Akun #${slot.slotNumber}: respons gambar FLUX.2 tidak valid"
+                lastCloudflareError = lastErr
+            } catch (_: SocketTimeoutException) {
+                cloudflareCooldownUntil[slot.slotNumber] = System.currentTimeMillis() + CLOUDFLARE_COOLDOWN_MS
+                lastErr = "Akun #${slot.slotNumber}: Timeout menghubungi FLUX.2"
+                lastCloudflareError = lastErr
+            } catch (_: OutOfMemoryError) {
+                lastErr = "Akun #${slot.slotNumber}: OOM saat mendekode gambar FLUX.2"
+                lastCloudflareError = lastErr
             } catch (t: Throwable) {
-                lastError = "Cloudflare Slot #${idx + 1}: ${t.message ?: "error jaringan"}"
+                lastErr = "Akun #${slot.slotNumber}: ${t.message ?: "error jaringan"}"
+                lastCloudflareError = lastErr
             } finally {
                 conn?.disconnect()
             }
         }
-        CloudAiResult(errorNote = lastError)
+        CloudAiResult(errorNote = lastErr, httpCode = lastCode, modelUsed = modelId)
     }
 
-    private fun writeUint8Array(writer: BufferedWriter, bytes: ByteArray) {
-        for (i in bytes.indices) {
-            if (i > 0) writer.write(',')
-            writer.write((bytes[i].toInt() and 0xFF).toString())
+    private fun decodeCloudflareImageResponse(rawBytes: ByteArray, contentType: String): Bitmap? {
+        if (rawBytes.isEmpty()) return null
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
+        if (contentType.startsWith("image/")) {
+            return BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
+        }
+        // Cloudflare REST v4 envelope: {"result": {"image": "<base64>"}, "success": true} atau {"image": "<base64>"}
+        val asText = runCatching { String(rawBytes, StandardCharsets.UTF_8).trim() }.getOrNull().orEmpty()
+        if (asText.startsWith("{")) {
+            val b64 = runCatching {
+                val obj = JSONObject(asText)
+                val nested = obj.optJSONObject("result")?.optString("image").orEmpty()
+                nested.ifBlank { obj.optString("image", "") }
+            }.getOrDefault("")
+            if (b64.isNotBlank()) {
+                val cleaned = b64.substringAfter("base64,", b64)
+                val imgBytes = runCatching { Base64.decode(cleaned, Base64.DEFAULT) }.getOrNull()
+                if (imgBytes != null && imgBytes.isNotEmpty()) {
+                    return BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size, opts)
+                }
+            }
+        }
+        // Fallback: coba decode langsung sebagai bitmap bytes
+        return runCatching { BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) }.getOrNull()
+    }
+
+    private fun writeFormField(out: DataOutputStream, boundary: String, name: String, value: String) {
+        out.writeBytes("--$boundary\r\n")
+        out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+        out.write(value.toByteArray(StandardCharsets.UTF_8))
+        out.writeBytes("\r\n")
+    }
+
+    private fun writeFileField(
+        out: DataOutputStream,
+        boundary: String,
+        name: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray
+    ) {
+        out.writeBytes("--$boundary\r\n")
+        out.writeBytes("Content-Disposition: form-data; name=\"$name\"; filename=\"$fileName\"\r\n")
+        out.writeBytes("Content-Type: $mimeType\r\n\r\n")
+        out.write(bytes)
+        out.writeBytes("\r\n")
     }
 
     private fun scaleMaxSide(src: Bitmap, maxSide: Int): Bitmap {

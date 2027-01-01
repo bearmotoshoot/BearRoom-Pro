@@ -1,8 +1,6 @@
 package id.web.bearroom.pro.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -96,10 +94,12 @@ fun PrecisionSlider(
         onFinish?.invoke()
     }
 
+    val isModified = abs(clamped - defaultValue) > 0.001f
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 1.dp)
+            .padding(vertical = 2.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -108,9 +108,9 @@ fun PrecisionSlider(
         ) {
             Text(
                 text = label,
-                color = BearColors.TextSecondary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
+                color = if (isModified) BearColors.TextPrimary else BearColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = if (isModified) FontWeight.Medium else FontWeight.Normal,
                 modifier = Modifier.pointerInput(defaultValue) {
                     detectTapGestures(onDoubleTap = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -121,42 +121,51 @@ fun PrecisionSlider(
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(BearColors.SurfaceElevated)
-                        .border(1.dp, BearColors.Border, RoundedCornerShape(4.dp))
                         .clickable { applyStepped(-step) },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("−", color = BearColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "−",
+                        color = BearColors.TextSecondary.copy(alpha = 0.65f),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
                 Text(
                     text = if (clamped > 0.001f && defaultValue == 0f) "+$formatted" else formatted,
-                    color = if (abs(clamped - defaultValue) > 0.001f) BearColors.PrimaryCyan else BearColors.TextPrimary,
+                    color = if (isModified) BearColors.PrimaryCyan else BearColors.TextPrimary.copy(alpha = 0.85f),
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.pointerInput(defaultValue) {
-                        detectTapGestures(onDoubleTap = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onChange(defaultValue)
-                            onFinish?.invoke()
-                        })
-                    }
+                    fontWeight = if (isModified) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier
+                        .padding(horizontal = 2.dp)
+                        .pointerInput(defaultValue) {
+                            detectTapGestures(onDoubleTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onChange(defaultValue)
+                                onFinish?.invoke()
+                            })
+                        }
                 )
                 Box(
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(BearColors.SurfaceElevated)
-                        .border(1.dp, BearColors.Border, RoundedCornerShape(4.dp))
                         .clickable { applyStepped(step) },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("+", color = BearColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "+",
+                        color = BearColors.TextSecondary.copy(alpha = 0.65f),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
             }
         }
@@ -164,7 +173,7 @@ fun PrecisionSlider(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(28.dp)
+                .height(26.dp)
                 .pointerInput(range, defaultValue, step) {
                     detectTapGestures(
                         onDoubleTap = {
@@ -196,7 +205,6 @@ fun PrecisionSlider(
                             val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
                             dragFraction = (dragFraction + dragAmount / usableW).coerceIn(0f, 1f)
                             var next = range.start + dragFraction * span
-                            // Snap halus saat melintasi titik default
                             val snapThresh = span * 0.012f
                             if (abs(next - defaultValue) < snapThresh) {
                                 next = defaultValue
@@ -217,14 +225,14 @@ fun PrecisionSlider(
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(28.dp)
+                    .height(26.dp)
             ) {
                 val pad = 10.dp.toPx()
                 val trackW = (size.width - pad * 2f).coerceAtLeast(1f)
                 val cy = size.height / 2f
-                val trackH = 3.5.dp.toPx()
+                val trackH = 2.5.dp.toPx()
 
-                // Inactive track
+                // Track non-aktif abu netral khas Lightroom
                 drawRoundRect(
                     color = BearColors.Border,
                     topLeft = Offset(pad, cy - trackH / 2f),
@@ -237,32 +245,35 @@ fun PrecisionSlider(
                 val defX = pad + defNorm * trackW
                 val thumbX = pad + valNorm * trackW
 
-                // Active highlight from default/zero to thumb
+                // Highlight biru lembut dari titik default ke posisi thumb
                 val startX = minOf(defX, thumbX)
                 val endX = maxOf(defX, thumbX)
-                drawRoundRect(
-                    color = BearColors.PrimaryCyan,
-                    topLeft = Offset(startX, cy - trackH / 2f),
-                    size = Size((endX - startX).coerceAtLeast(2f), trackH),
-                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
-                )
+                if (endX - startX > 1f) {
+                    drawRoundRect(
+                        color = BearColors.PrimaryCyan,
+                        topLeft = Offset(startX, cy - trackH / 2f),
+                        size = Size((endX - startX).coerceAtLeast(2f), trackH),
+                        cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+                    )
+                }
 
-                // Zero/default tick mark
-                drawCircle(
+                // Tanda garis tengah (titik 0 / default) tipis ala Lightroom
+                drawLine(
                     color = BearColors.TextSecondary.copy(alpha = 0.7f),
-                    radius = 2.5.dp.toPx(),
-                    center = Offset(defX, cy)
+                    start = Offset(defX, cy - 4.5.dp.toPx()),
+                    end = Offset(defX, cy + 4.5.dp.toPx()),
+                    strokeWidth = 1.2.dp.toPx()
                 )
 
-                // Thumb
+                // Thumb lingkaran putih bersih tanpa glow neon berlebihan
                 drawCircle(
-                    color = BearColors.PrimaryCyan.copy(alpha = 0.25f),
-                    radius = 10.dp.toPx(),
+                    color = BearColors.Background.copy(alpha = 0.6f),
+                    radius = 8.dp.toPx(),
                     center = Offset(thumbX, cy)
                 )
                 drawCircle(
                     color = BearColors.TextPrimary,
-                    radius = 7.dp.toPx(),
+                    radius = 6.5.dp.toPx(),
                     center = Offset(thumbX, cy)
                 )
             }

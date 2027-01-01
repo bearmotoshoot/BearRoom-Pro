@@ -9,7 +9,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import id.web.bearroom.pro.data.AiKeyConfig
 import id.web.bearroom.pro.data.DetectedObjectType
+import id.web.bearroom.pro.data.IndexedApiKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -91,7 +93,7 @@ class ObjectSegmenter(private val context: Context) {
 
     /**
      * Menghasilkan bitmap mask ARGB (alpha 0..255) berukuran sama dengan [source].
-     * Jika mode Online aktif & Gemini API Key tersedia, gunakan `gemini-3.5-flash-lite`
+     * Jika mode Online aktif & Gemini API Key tersedia, gunakan `gemini-3.5-flash-lite` (rotasi 11 key)
      * lalu disempurnakan dengan segmentasi YOLOv8n-Seg / foreground-edge di perangkat.
      */
     suspend fun segmentObject(
@@ -100,7 +102,7 @@ class ObjectSegmenter(private val context: Context) {
         tapX: Float = 0.5f,
         tapY: Float = 0.5f,
         useOnline: Boolean = false,
-        geminiKeys: List<String> = emptyList()
+        geminiKeys: List<IndexedApiKey> = emptyList()
     ): Bitmap = withContext(Dispatchers.Default) {
         if (useOnline && geminiKeys.isNotEmpty() && CloudAiClient.isNetworkConnected(context)) {
             val query = when (type) {
@@ -120,9 +122,15 @@ class ObjectSegmenter(private val context: Context) {
             )
             val boxes = res.value
             if (!boxes.isNullOrEmpty()) {
-                val refined = refineBoxesToMask(source, boxes, invert = (type == DetectedObjectType.BACKGROUND))
-                activeBackend = "Gemini 3.5 Flash Lite (Slot #${res.usedSlot})"
-                return@withContext refined
+                val refined = try {
+                    refineBoxesToMask(source, boxes, invert = (type == DetectedObjectType.BACKGROUND))
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
+                if (refined != null) {
+                    activeBackend = "Gemini 3.5 Flash Lite (Key #${res.usedSlot}/${AiKeyConfig.GEMINI_SLOT_COUNT})"
+                    return@withContext refined
+                }
             }
         }
 
@@ -144,12 +152,12 @@ class ObjectSegmenter(private val context: Context) {
     }
 
     /**
-     * Smart Object Finder berbasis teks bebas memakai `gemini-3.5-flash-lite`.
+     * Smart Object Finder berbasis teks bebas memakai `gemini-3.5-flash-lite` (rotasi 11 key).
      */
     suspend fun segmentSmartQuery(
         source: Bitmap,
         query: String,
-        geminiKeys: List<String>
+        geminiKeys: List<IndexedApiKey>
     ): Bitmap? = withContext(Dispatchers.Default) {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty() || geminiKeys.isEmpty() || !CloudAiClient.isNetworkConnected(context)) {
@@ -162,8 +170,12 @@ class ObjectSegmenter(private val context: Context) {
         )
         val boxes = res.value ?: return@withContext null
         if (boxes.isEmpty()) return@withContext null
-        activeBackend = "Gemini 3.5 Flash Lite (Slot #${res.usedSlot})"
-        refineBoxesToMask(source, boxes, invert = false)
+        activeBackend = "Gemini 3.5 Flash Lite (Key #${res.usedSlot}/${AiKeyConfig.GEMINI_SLOT_COUNT})"
+        try {
+            refineBoxesToMask(source, boxes, invert = false)
+        } catch (_: OutOfMemoryError) {
+            null
+        }
     }
 
     /**
@@ -172,7 +184,7 @@ class ObjectSegmenter(private val context: Context) {
     suspend fun detectDistractions(
         source: Bitmap,
         useOnline: Boolean = false,
-        geminiKeys: List<String> = emptyList()
+        geminiKeys: List<IndexedApiKey> = emptyList()
     ): Bitmap = withContext(Dispatchers.Default) {
         if (useOnline && geminiKeys.isNotEmpty() && CloudAiClient.isNetworkConnected(context)) {
             val res = CloudAiClient.detectObjectsWithGemini(
@@ -182,8 +194,15 @@ class ObjectSegmenter(private val context: Context) {
             )
             val boxes = res.value
             if (!boxes.isNullOrEmpty()) {
-                activeBackend = "Gemini 3.5 Flash Lite (Slot #${res.usedSlot})"
-                return@withContext refineBoxesToMask(source, boxes, invert = false)
+                val refined = try {
+                    refineBoxesToMask(source, boxes, invert = false)
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
+                if (refined != null) {
+                    activeBackend = "Gemini 3.5 Flash Lite (Key #${res.usedSlot}/${AiKeyConfig.GEMINI_SLOT_COUNT})"
+                    return@withContext refined
+                }
             }
         }
 

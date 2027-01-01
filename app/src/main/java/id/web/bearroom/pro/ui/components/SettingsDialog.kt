@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.sp
 import id.web.bearroom.pro.data.AiEngineMode
 import id.web.bearroom.pro.data.AiKeyConfig
 import id.web.bearroom.pro.data.ColorSpaceOption
+import id.web.bearroom.pro.engine.CloudAiClient
+import id.web.bearroom.pro.engine.CloudAiDiagnostics
 import id.web.bearroom.pro.ui.theme.BearColors
 import java.util.Locale
 
@@ -57,7 +59,9 @@ fun SettingsDialog(
     segmentBackend: String,
     activeLutName: String?,
     aiConfig: AiKeyConfig,
+    aiDiagnostics: CloudAiDiagnostics = CloudAiDiagnostics(),
     onAiConfigChange: (AiKeyConfig) -> Unit,
+    onResetAiCooldowns: () -> Unit = {},
     onColorSpaceChange: (ColorSpaceOption) -> Unit,
     onHapticSnapChange: (Boolean) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
@@ -68,6 +72,8 @@ fun SettingsDialog(
 ) {
     var draftAi by remember(aiConfig) { mutableStateOf(aiConfig) }
     var showKeys by remember { mutableStateOf(false) }
+    var showAllGeminiSlots by remember { mutableStateOf(false) }
+    var bulkGeminiText by remember { mutableStateOf("") }
 
     val freeStorageLabel = remember {
         runCatching {
@@ -149,39 +155,180 @@ fun SettingsDialog(
                         }
                     }
 
-                    val keyVisual = if (showKeys) VisualTransformation.None else PasswordVisualTransformation()
+                    // Indikator Status Aktif & Diagnostik HTTP
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BearColors.SurfaceElevated)
+                            .border(1.dp, BearColors.Border, RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Status & Diagnostik AI Online",
+                                color = BearColors.PrimaryCyan,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            TextButton(
+                                onClick = onResetAiCooldowns,
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(24.dp)
+                            ) {
+                                Text("Reset Cooldown", color = BearColors.PrimaryCyan, fontSize = 9.5.sp)
+                            }
+                        }
+                        Text(
+                            text = buildString {
+                                append(aiDiagnostics.geminiStatusText)
+                                if (aiDiagnostics.geminiCooldownCount > 0) {
+                                    append(" · ${aiDiagnostics.geminiCooldownCount} cooldown")
+                                }
+                            },
+                            color = BearColors.TextPrimary,
+                            fontSize = 10.5.sp
+                        )
+                        if (!aiDiagnostics.lastGeminiError.isNullOrBlank()) {
+                            Text(
+                                "Error Gemini terakhir: ${aiDiagnostics.lastGeminiError}",
+                                color = androidx.compose.ui.graphics.Color(0xFFFF8A80),
+                                fontSize = 9.5.sp
+                            )
+                        }
+                        Text(
+                            text = buildString {
+                                append(aiDiagnostics.cloudflareStatusText)
+                                if (aiDiagnostics.lastCloudflareModel.isNotBlank()) {
+                                    val shortModel = aiDiagnostics.lastCloudflareModel.substringAfterLast('/')
+                                    append(" · $shortModel")
+                                }
+                            },
+                            color = BearColors.TextPrimary,
+                            fontSize = 10.5.sp
+                        )
+                        if (!aiDiagnostics.lastCloudflareError.isNullOrBlank()) {
+                            Text(
+                                "Error Cloudflare terakhir: ${aiDiagnostics.lastCloudflareError}",
+                                color = androidx.compose.ui.graphics.Color(0xFFFF8A80),
+                                fontSize = 9.5.sp
+                            )
+                        }
+                    }
 
-                    Text(
-                        "Gemini 3.5 Flash Lite (Masking & Smart Finder)",
-                        color = BearColors.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+                    val keyVisual = if (showKeys) VisualTransformation.None else PasswordVisualTransformation()
+                    val normalizedGemini = draftAi.normalizedGeminiKeys()
+                    val filledGeminiCount = normalizedGemini.count { it.isNotEmpty() }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Gemini 3.5 Flash Lite ($filledGeminiCount/${AiKeyConfig.GEMINI_SLOT_COUNT} Slot)",
+                                color = BearColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                "Smart Finder & Masking · kompres maks 768px · rotasi otomatis",
+                                color = BearColors.TextSecondary,
+                                fontSize = 9.5.sp
+                            )
+                        }
+                    }
+
+                    // Kotak Tempel Massal (Bulk Paste)
                     OutlinedTextField(
-                        value = draftAi.geminiKey1,
-                        onValueChange = { draftAi = draftAi.copy(geminiKey1 = it) },
-                        label = { Text("Gemini API Key #1", fontSize = 10.sp) },
-                        singleLine = true,
+                        value = bulkGeminiText,
+                        onValueChange = { bulkGeminiText = it },
+                        label = { Text("Tempel Massal (Bulk Paste) 11 Key", fontSize = 10.sp) },
+                        placeholder = { Text("Pisahkan dengan koma atau baris baru...", fontSize = 10.sp) },
+                        minLines = 2,
+                        maxLines = 4,
                         visualTransformation = keyVisual,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = draftAi.geminiKey2,
-                        onValueChange = { draftAi = draftAi.copy(geminiKey2 = it) },
-                        label = { Text("Gemini API Key #2 (Cadangan)", fontSize = 10.sp) },
-                        singleLine = true,
-                        visualTransformation = keyVisual,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                draftAi = draftAi.withBulkGeminiKeys(bulkGeminiText)
+                                bulkGeminiText = ""
+                                onAiConfigChange(draftAi)
+                            },
+                            enabled = bulkGeminiText.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
+                            modifier = Modifier.weight(1f).height(34.dp),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text("Terapkan ke 11 Slot", color = androidx.compose.ui.graphics.Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Button(
+                            onClick = {
+                                draftAi = draftAi.copy(geminiKeys = List(AiKeyConfig.GEMINI_SLOT_COUNT) { "" })
+                                bulkGeminiText = ""
+                                onAiConfigChange(draftAi)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = BearColors.SurfaceElevated),
+                            modifier = Modifier
+                                .height(34.dp)
+                                .border(1.dp, BearColors.Border, RoundedCornerShape(8.dp)),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            Text("Kosongkan", color = BearColors.TextSecondary, fontSize = 10.sp)
+                        }
+                    }
+
+                    TextButton(
+                        onClick = { showAllGeminiSlots = !showAllGeminiSlots },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text(
+                            if (showAllGeminiSlots) "Sembunyikan Daftar 11 Slot" else "Lihat / Edit 11 Slot Key (#1 - #11)",
+                            color = BearColors.PrimaryCyan,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    if (showAllGeminiSlots) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            normalizedGemini.forEachIndexed { idx, keyValue ->
+                                OutlinedTextField(
+                                    value = keyValue,
+                                    onValueChange = { next ->
+                                        draftAi = draftAi.withGeminiSlot(idx, next)
+                                    },
+                                    label = { Text("Gemini Key #${idx + 1}", fontSize = 10.sp) },
+                                    singleLine = true,
+                                    visualTransformation = keyVisual,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
 
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "Cloudflare Workers AI (Hapus Objek & Regenerasi)",
+                        "Cloudflare Workers AI · FLUX.2 Klein (2 Akun)",
                         color = BearColors.TextPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
                     )
-                    Text("Slot #1 (Utama)", color = BearColors.TextSecondary, fontSize = 10.sp)
+                    Text(
+                        "Hapus: flux-2-klein-4b · Regenerasi: flux-2-klein-9b · steps=4 · Smart Crop",
+                        color = BearColors.TextSecondary,
+                        fontSize = 9.5.sp
+                    )
+                    Text("Akun #1 (Utama)", color = BearColors.TextSecondary, fontSize = 10.sp)
                     OutlinedTextField(
                         value = draftAi.cfAccount1,
                         onValueChange = { draftAi = draftAi.copy(cfAccount1 = it) },
@@ -198,7 +345,7 @@ fun SettingsDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Text("Slot #2 (Cadangan)", color = BearColors.TextSecondary, fontSize = 10.sp)
+                    Text("Akun #2 (Cadangan / Auto-Failover)", color = BearColors.TextSecondary, fontSize = 10.sp)
                     OutlinedTextField(
                         value = draftAi.cfAccount2,
                         onValueChange = { draftAi = draftAi.copy(cfAccount2 = it) },
@@ -216,7 +363,7 @@ fun SettingsDialog(
                     )
 
                     Text(
-                        "Disimpan terenkripsi AndroidKeyStore · Otomatis rotasi ke Slot #2 bila limit.",
+                        "Disimpan terenkripsi AndroidKeyStore AES-256-GCM · Cooldown 60 dtk jika 429/timeout · Auto-fallback ke MI-GAN v2 offline bila kedua akun gagal.",
                         color = BearColors.TextSecondary,
                         fontSize = 9.5.sp
                     )
@@ -277,8 +424,10 @@ fun SettingsDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text("Status Engine & Penyimpanan", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    Text("migan_pipeline_v2.onnx · $inpaintBackend", color = BearColors.TextPrimary, fontSize = 11.sp)
-                    Text("yolov8n-seg.onnx · $segmentBackend", color = BearColors.TextPrimary, fontSize = 11.sp)
+                    Text("Online Deteksi · ${CloudAiClient.GEMINI_MODEL}", color = BearColors.TextPrimary, fontSize = 11.sp)
+                    Text("Online Hapus · flux-2-klein-4b / 9b", color = BearColors.TextPrimary, fontSize = 11.sp)
+                    Text("Offline · migan_pipeline_v2.onnx · $inpaintBackend", color = BearColors.TextSecondary, fontSize = 11.sp)
+                    Text("Offline · yolov8n-seg.onnx · $segmentBackend", color = BearColors.TextSecondary, fontSize = 11.sp)
                     Text("LUT 3D Aktif · ${activeLutName ?: "Belum dimuat"}", color = BearColors.TextSecondary, fontSize = 11.sp)
                     Text("Penyimpanan · $freeStorageLabel", color = BearColors.TextSecondary, fontSize = 11.sp)
                 }
