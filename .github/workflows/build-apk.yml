@@ -25,9 +25,19 @@ jobs:
       - name: Unduh Model AI (MI-GAN 28MB, YOLOv8n-Seg 13MB, & RMBG-1.4 44MB)
         run: |
           mkdir -p app/src/main/assets/models
-          curl -fL --retry 3 -o app/src/main/assets/models/migan_pipeline_v2.onnx https://huggingface.co
-          curl -fL --retry 3 -o app/src/main/assets/models/yolov8n-seg.onnx https://huggingface.co
-          curl -fL --retry 3 -o app/src/main/assets/models/rmbg-1.4.onnx https://huggingface.co
+          cd app/src/main/assets/models
+          HF=https://huggingface.co
+          unduh() {  # nama_file url ukuran_minimal_MB
+            curl -fL --retry 3 -o "$1" "$2"
+            if [ "$(stat -c%s "$1")" -lt $(($3 * 1000000)) ]; then
+              echo "::error::Model $1 terlalu kecil, cek URL-nya"
+              exit 1
+            fi
+          }
+          unduh migan_pipeline_v2.onnx $HF/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx 20
+          unduh yolov8n-seg.onnx $HF/unileon-robotics/YOLO8-ONNX/resolve/main/yolov8n-seg.onnx 10
+          unduh rmbg-1.4.onnx $HF/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx 35
+          cd "$GITHUB_WORKSPACE"
           ls -lh app/src/main/assets/models
 
       - name: Setup Gradle & Build Release APK
