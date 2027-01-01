@@ -53,7 +53,7 @@ class OnnxInpainter(private val context: Context) {
         private const val CLOUDFLARE_LARGE_PATCH = 768
         private const val CLOUDFLARE_PAD_RATIO = 0.25f
         private const val PADDING_RATIO = 0.65f
-        private const val DILATE_RADIUS_BASE_PX = 12
+        private const val DILATE_RADIUS_BASE_PX = 16
         private const val FEATHER_RADIUS_BASE_PX = 10
     }
 
@@ -123,8 +123,8 @@ class OnnxInpainter(private val context: Context) {
         lastFallbackToastMessage = null
 
         // Skala radius dilasi proporsional dengan resolusi foto agar tepi & bayangan objek tertutup rapat
-        val scaleFactor = (max(source.width, source.height) / 1200f).coerceIn(0.6f, 2.0f)
-        val dilatePx = (DILATE_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(6, 24)
+        val scaleFactor = (max(source.width, source.height) / 1200f).coerceIn(0.6f, 3.5f)
+        val dilatePx = (DILATE_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(10, 48)
         val featherPx = (FEATHER_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(5, 20)
 
         val dilatedMask = dilateMaskMorphological(mask, radius = dilatePx)
@@ -138,8 +138,8 @@ class OnnxInpainter(private val context: Context) {
         val tryOnline = useOnline && cloudflareSlots.any { it.isValid } && CloudAiClient.isNetworkConnected(context)
 
         val padRatio = if (tryOnline) CLOUDFLARE_PAD_RATIO else (PADDING_RATIO + (variationSeed % 4) * 0.12f)
-        val padX = (bw * padRatio).toInt().coerceAtLeast(36)
-        val padY = (bh * padRatio).toInt().coerceAtLeast(36)
+        val padX = (bw * padRatio).toInt().coerceAtLeast(64)
+        val padY = (bh * padRatio).toInt().coerceAtLeast(64)
         val desiredSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(if (tryOnline) 256 else 224)
 
         val jitterX = if (!tryOnline && variationSeed > 0) ((variationSeed % 3) - 1) * (padX / 4) else 0
@@ -217,7 +217,10 @@ class OnnxInpainter(private val context: Context) {
 
             // Tempel hasil ke resolusi asli dengan box-blur feathering piksel nyata
             val result = source.copy(Bitmap.Config.ARGB_8888, true)
-            featheredMask = featherMaskBoxBlur(maskCrop, radius = featherPx)
+            // Feather hanya ke arah luar: area mask tetap 100% hasil AI agar tepi objek asli tidak tembus
+            val outerMask = dilateMaskMorphological(maskCrop, radius = featherPx)
+            featheredMask = featherMaskBoxBlur(outerMask, radius = (featherPx / 2).coerceAtLeast(1))
+            outerMask.recycle()
             blendedPatch = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888)
             val patchCanvas = Canvas(blendedPatch)
             patchCanvas.drawBitmap(
