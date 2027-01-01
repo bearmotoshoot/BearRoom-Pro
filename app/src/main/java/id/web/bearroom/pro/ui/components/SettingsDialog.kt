@@ -30,6 +30,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +49,7 @@ import id.web.bearroom.pro.data.AiKeyConfig
 import id.web.bearroom.pro.data.ColorSpaceOption
 import id.web.bearroom.pro.engine.CloudAiClient
 import id.web.bearroom.pro.engine.CloudAiDiagnostics
+import id.web.bearroom.pro.engine.LamaModel
 import id.web.bearroom.pro.ui.theme.BearColors
 import java.util.Locale
 
@@ -102,6 +105,8 @@ fun SettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                OfflineEraserPicker()
+
                 // Mode Pemrosesan AI (Offline vs Online Cloud AI)
                 Column(
                     modifier = Modifier
@@ -426,7 +431,7 @@ fun SettingsDialog(
                     Text("Status Engine & Penyimpanan", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     Text("Online Deteksi · ${CloudAiClient.GEMINI_MODEL}", color = BearColors.TextPrimary, fontSize = 11.sp)
                     Text("Online Hapus · flux-2-klein-4b / 9b", color = BearColors.TextPrimary, fontSize = 11.sp)
-                    Text("Offline · migan_pipeline_v2.onnx · $inpaintBackend", color = BearColors.TextSecondary, fontSize = 11.sp)
+                    Text("Hapus · $inpaintBackend", color = BearColors.TextSecondary, fontSize = 11.sp)
                     Text("Offline · yolov8n-seg.onnx · $segmentBackend", color = BearColors.TextSecondary, fontSize = 11.sp)
                     Text("LUT 3D Aktif · ${activeLutName ?: "Belum dimuat"}", color = BearColors.TextSecondary, fontSize = 11.sp)
                     Text("Penyimpanan · $freeStorageLabel", color = BearColors.TextSecondary, fontSize = 11.sp)
@@ -468,4 +473,37 @@ fun SettingsDialog(
             }
         }
     )
+}
+
+@Composable
+private fun OfflineEraserPicker() {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { LamaModel.refresh(context) }
+    val progress = LamaModel.progress
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Hapus Objek Offline", color = BearColors.PrimaryCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = !LamaModel.useLama,
+                onClick = { LamaModel.select(context, false) },
+                label = { Text("Cepat (MI-GAN)", fontSize = 11.sp) }
+            )
+            FilterChip(
+                selected = LamaModel.useLama,
+                enabled = LamaModel.downloaded,
+                onClick = { LamaModel.select(context, true) },
+                label = { Text("Kualitas (LaMa)", fontSize = 11.sp) }
+            )
+        }
+        if (!LamaModel.downloaded) {
+            TextButton(onClick = { LamaModel.download(context) }, enabled = progress == null) {
+                Text(
+                    if (progress == null) "Unduh LaMa (±208 MB, pakai Wi-Fi)" else "Mengunduh $progress%",
+                    fontSize = 11.sp
+                )
+            }
+        }
+        LamaModel.error?.let { Text(it, color = BearColors.TextSecondary, fontSize = 11.sp) }
+    }
 }

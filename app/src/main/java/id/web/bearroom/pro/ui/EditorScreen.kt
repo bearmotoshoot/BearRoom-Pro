@@ -2602,7 +2602,7 @@ fun EditorScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (state.aiConfig.mode == AiEngineMode.ONLINE) "Online FLUX.2" else "Offline MI-GAN",
+                                    text = if (state.aiConfig.mode == AiEngineMode.ONLINE) "Online FLUX.2" else if (id.web.bearroom.pro.engine.LamaModel.useLama) "Offline LaMa" else "Offline MI-GAN",
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (state.aiConfig.mode == AiEngineMode.ONLINE) BearColors.PrimaryCyan else BearColors.TextSecondary

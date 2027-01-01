@@ -28,7 +28,7 @@ import kotlin.math.roundToInt
  * Offline & Online AI Generative Eraser:
  * 1. Online: Cloudflare FLUX.2 Klein (Smart Crop 512/768).
  * 2. Utama Offline: MI-GAN v2 (`assets/models/migan_pipeline_v2.onnx`, ~28 MB) dengan Morphological Dilation & Box-Blur Feathering nyata.
- * 3. Opsional: LaMa (`assets/models/lama_fp32.onnx`) jika tersedia.
+ * 3. Kualitas Offline: LaMa, diunduh dari dalam aplikasi (lihat LamaModel).
  * 4. Fallback: TeleaInpainter.
  */
 class OnnxInpainter(private val context: Context) {
@@ -47,7 +47,6 @@ class OnnxInpainter(private val context: Context) {
 
     companion object {
         private const val MIGAN_ASSET_PATH = "models/migan_pipeline_v2.onnx"
-        private const val LAMA_ASSET_PATH = "models/lama_fp32.onnx"
         private const val MODEL_SIZE = 512
         private const val CLOUDFLARE_SMALL_PATCH = 512
         private const val CLOUDFLARE_LARGE_PATCH = 768
@@ -58,34 +57,33 @@ class OnnxInpainter(private val context: Context) {
     }
 
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
-        if (ortSession != null) return@withContext true
+        LamaModel.refresh(context)
+        val wantLama = LamaModel.useLama && LamaModel.downloaded
+        val wanted = if (wantLama) ModelKind.LAMA else ModelKind.MIGAN
+        if (ortSession != null && modelKind == wanted) return@withContext true
+        // Mode berubah: lepas sesi lama agar dua model tidak menumpuk di RAM
+        ortSession?.close()
+        ortSession = null
+        modelKind = ModelKind.NONE
 
-        val miganExists = runCatching { context.assets.open(MIGAN_ASSET_PATH).use { true } }.getOrDefault(false)
-        val lamaExists = if (!miganExists) {
-            runCatching { context.assets.open(LAMA_ASSET_PATH).use { true } }.getOrDefault(false)
-        } else false
-
-        val (assetPath, cacheName, kind) = when {
-            miganExists -> Triple(MIGAN_ASSET_PATH, "migan_pipeline_v2.onnx", ModelKind.MIGAN)
-            lamaExists -> Triple(LAMA_ASSET_PATH, "lama_fp32.onnx", ModelKind.LAMA)
-            else -> {
-                activeBackend = "Telea Fallback (model ONNX tidak ditemukan)"
-                modelKind = ModelKind.NONE
-                return@withContext false
-            }
-        }
-
-        val cachedModel = File(context.filesDir, cacheName)
-        if (!cachedModel.exists() || cachedModel.length() < 1024L * 1024L) {
-            runCatching {
-                context.assets.open(assetPath).use { input ->
-                    cachedModel.outputStream().use { output -> input.copyTo(output) }
+        val cachedModel = if (wantLama) {
+            LamaModel.file(context)
+        } else {
+            File(context.filesDir, "migan_pipeline_v2.onnx").also { target ->
+                if (!target.exists() || target.length() < 1024L * 1024L) {
+                    runCatching {
+                        context.assets.open(MIGAN_ASSET_PATH).use { input ->
+                            target.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }.onFailure {
+                        target.delete()
+                        activeBackend = "Telea Fallback (model MI-GAN tidak ditemukan)"
+                        return@withContext false
+                    }
                 }
-            }.onFailure {
-                activeBackend = "Telea Fallback"
-                return@withContext false
             }
         }
+        val kind = wanted
 
         return@withContext runCatching {
             val env = OrtEnvironment.getEnvironment()
@@ -183,12 +181,12 @@ class OnnxInpainter(private val context: Context) {
                     activeBackend = "Cloudflare $shortModel (Akun #${cloudRes.usedSlot}/2)"
                 } else {
                     val reason = cloudRes.errorNote?.take(72) ?: "kuota/koneksi gagal"
-                    lastFallbackToastMessage = "Cloudflare gagal ($reason) — dialihkan ke MI-GAN v2 offline"
+                    lastFallbackToastMessage = "Cloudflare gagal ($reason) — dialihkan ke model offline"
                 }
             } else if (useOnline && cloudflareSlots.none { it.isValid }) {
-                lastFallbackToastMessage = "Akun Cloudflare belum diisi — memakai MI-GAN v2 offline"
+                lastFallbackToastMessage = "Akun Cloudflare belum diisi — memakai model offline"
             } else if (useOnline) {
-                lastFallbackToastMessage = "Tidak ada koneksi internet — memakai MI-GAN v2 offline"
+                lastFallbackToastMessage = "Tidak ada koneksi internet — memakai model offline"
             }
 
             inpaintedCrop = cloudPatch ?: run {
@@ -388,13 +386,11 @@ class OnnxInpainter(private val context: Context) {
                     @Suppress("UNCHECKED_CAST")
                     val tensorData = res[0].value as Array<Array<Array<FloatArray>>>
                     val outArr = IntArray(plane)
-                    val maxVal = max(tensorData[0][0][0][0], 1f)
-                    val scale = if (maxVal > 2f) 1f else 255f
                     for (y in 0 until MODEL_SIZE) {
                         for (x in 0 until MODEL_SIZE) {
-                            val r = (tensorData[0][0][y][x] * scale).toInt().coerceIn(0, 255)
-                            val g = (tensorData[0][1][y][x] * scale).toInt().coerceIn(0, 255)
-                            val b = (tensorData[0][2][y][x] * scale).toInt().coerceIn(0, 255)
+                            val r = tensorData[0][0][y][x].toInt().coerceIn(0, 255)
+                            val g = tensorData[0][1][y][x].toInt().coerceIn(0, 255)
+                            val b = tensorData[0][2][y][x].toInt().coerceIn(0, 255)
                             outArr[y * MODEL_SIZE + x] = Color.rgb(r, g, b)
                         }
                     }
