@@ -158,4 +158,39 @@ object XmpPresetParser {
         if (!attr.isNullOrBlank()) return attr
         return fallback.removeSuffix(".xmp").removeSuffix(".XMP").ifBlank { "Preset XMP" }
     }
+
+    fun exportPresetToXmp(preset: PresetItem): String {
+        val e = preset.state
+        val tempRaw = (e.temp / 100f) * 4500f + 5500f
+        return """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 7.0-c000 1.000000, 2021/01/01-00:00:00">
+             <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+              <rdf:Description rdf:about=""
+                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+                crs:Version="14.0"
+                crs:ProcessVersion="11.0"
+                crs:Name="${preset.name}"
+                crs:Exposure2012="${e.exposure}"
+                crs:Contrast2012="${e.contrast}"
+                crs:Highlights2012="${e.highlights}"
+                crs:Shadows2012="${e.shadows}"
+                crs:Whites2012="${e.whites}"
+                crs:Blacks2012="${e.blacks}"
+                crs:Temperature="$tempRaw"
+                crs:Tint="${e.tint}"
+                crs:Vibrance="${e.vibrance}"
+                crs:Saturation="${e.saturation}"
+                crs:Texture="${e.texture}"
+                crs:Clarity2012="${e.clarity}"
+                crs:Dehaze="${e.dehaze}"
+                crs:PostCropVignetteAmount="${e.vignetteAmount}"
+                crs:GrainAmount="${e.grainAmount}"
+                crs:Sharpness="${e.sharpenAmount}"
+                crs:LuminanceSmoothing="${e.noiseLuminance}"
+                crs:ColorNoiseReduction="${e.noiseColor}"/>
+             </rdf:RDF>
+            </x:xmpmeta>
+        """.trimIndent()
+    }
 }
+

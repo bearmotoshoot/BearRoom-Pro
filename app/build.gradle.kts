@@ -32,8 +32,8 @@ android {
         applicationId = "id.web.bearroom.pro"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 6
+        versionName = "1.0.5"
 
         // Pangkas resource bahasa yang tidak dipakai ("in" = kode resource Android untuk Indonesia)
         resourceConfigurations += listOf("en", "in", "id")

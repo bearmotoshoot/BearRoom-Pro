@@ -77,5 +77,5 @@ jobs:
       - name: Upload Hasil APK Release
         uses: actions/upload-artifact@v4
         with:
-          name: BearRoom-Pro-Release-v1.0.3
+          name: BearRoom-Pro-Release-v1.0.5
           path: app/build/outputs/apk/release/*.apk

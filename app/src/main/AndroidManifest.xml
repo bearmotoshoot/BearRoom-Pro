@@ -25,6 +25,7 @@
     <application
         android:name=".BearRoomApp"
         android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:hardwareAccelerated="true"
         android:largeHeap="true"
         android:icon="@android:drawable/ic_menu_camera"

@@ -179,6 +179,7 @@ data class EditorUiState(
     val activeEraseBounds: RectF? = null,
     val eraseSeed: Int = 0,
     val presets: List<PresetItem> = PresetRepository.builtInPresets,
+    val presetCategoryFilter: String = "Semua",
     val favoritePresetIds: Set<String> = setOf("cine_teal", "nordic_matte"),
     val presetIntensity: Float = 100f,
     val selectedPresetId: String? = null,
@@ -271,8 +272,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
-    private val inpainter = OnnxInpainter(application)
-    private val segmenter = ObjectSegmenter(application)
+    private val inpainter by lazy { OnnxInpainter(application) }
+    private val segmenter by lazy { ObjectSegmenter(application) }
     private val eraseUndoStack = mutableListOf<Bitmap>()
     private var lastPreEraseBitmap: Bitmap? = null
     private var lastEraseMask: Bitmap? = null
@@ -288,12 +289,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         CrashRecoveryHandler.onBeforeCrash = { saveDraftSync() }
-        viewModelScope.launch {
-            inpainter.initialize()
-            segmenter.initialize()
-            val snapshot = withContext(Dispatchers.IO) {
-                WorkspaceDraftStore.loadSnapshot(getApplication())
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                // Bersihkan cache lama jika melebihi 150MB agar penyimpanan internal tidak penuh
+                val inpaintDir = File(getApplication<Application>().filesDir, "inpaint_cache")
+                val maskDir = File(getApplication<Application>().filesDir, "mask_cache")
+                listOf(inpaintDir, maskDir).forEach { dir ->
+                    if (dir.exists() && dir.isDirectory) {
+                        val files = dir.listFiles()
+                        if (files != null && files.sumOf { it.length() } > 150L * 1024 * 1024) {
+                            files.sortBy { it.lastModified() }
+                            for (f in files.take(files.size / 2)) {
+                                runCatching { f.delete() }
+                            }
+                        }
+                    }
+                }
             }
+            runCatching { inpainter.initialize() }
+            runCatching { segmenter.initialize() }
+            val snapshot = WorkspaceDraftStore.loadSnapshot(getApplication())
             val restored = snapshot.items.map { rec ->
                 PhotoItem(
                     id = rec.id,
@@ -2116,6 +2131,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 noiseColor = if (p.noiseColor > 0f) p.noiseColor * t else cur.noiseColor
             )
         }
+    }
+
+    fun setPresetCategoryFilter(cat: String) {
+        _uiState.update { it.copy(presetCategoryFilter = cat) }
+    }
+
+    fun exportSelectedPresetAsXmp(): String? {
+        val selId = _uiState.value.selectedPresetId
+        val preset = _uiState.value.presets.firstOrNull { it.id == selId } ?: _uiState.value.presets.firstOrNull() ?: return null
+        return XmpPresetParser.exportPresetToXmp(preset)
     }
 
     fun setPresetIntensity(intensity: Float) {
