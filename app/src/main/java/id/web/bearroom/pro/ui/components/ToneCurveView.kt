@@ -7,17 +7,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -135,82 +134,46 @@ fun ToneCurveView(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        val neutralChipColors = FilterChipDefaults.filterChipColors(
-            containerColor = BearColors.SurfaceElevated,
-            labelColor = BearColors.TextSecondary,
-            selectedContainerColor = BearColors.CyanGlow,
-            selectedLabelColor = BearColors.TextPrimary
-        )
+        // Baris 1 ringkas ala Lightroom: Mode (Titik | Parametrik) + Tarik Foto + Reset
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(
-                    selected = toneCurve.mode == CurveMode.POINT,
-                    onClick = {
-                        currentOnStart?.invoke()
-                        onChange(toneCurve.copy(mode = CurveMode.POINT))
-                        currentOnEnd?.invoke("Mode Kurva Titik")
-                    },
-                    colors = neutralChipColors,
-                    label = { Text("Kurva Titik", fontSize = 11.sp) }
-                )
-                FilterChip(
-                    selected = toneCurve.mode == CurveMode.PARAMETRIC,
-                    onClick = {
-                        currentOnStart?.invoke()
-                        onChange(toneCurve.copy(mode = CurveMode.PARAMETRIC))
-                        currentOnEnd?.invoke("Mode Kurva Parametrik")
-                    },
-                    colors = neutralChipColors,
-                    label = { Text("Parametrik", fontSize = 11.sp) }
-                )
-            }
-            TextButton(onClick = {
-                currentOnStart?.invoke()
-                if (toneCurve.mode == CurveMode.POINT) {
-                    updatePoints(listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)))
-                    selectedIndex = -1
-                    currentOnEnd?.invoke("Reset Kurva ${channelLabels[activeChannel]}")
-                } else {
-                    onChange(toneCurve.copy(parametric = ParametricCurveState()))
-                    currentOnEnd?.invoke("Reset Kurva Parametrik")
-                }
-            }) {
-                val resetLabel = if (toneCurve.mode == CurveMode.POINT) "Reset ${channelLabels[activeChannel]}" else "Reset Parametrik"
-                Text(resetLabel, color = BearColors.PrimaryCyan, fontSize = 11.sp)
-            }
-        }
-
-        if (toneCurve.mode == CurveMode.POINT) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(BearColors.SurfaceElevated)
+                    .border(0.8.dp, BearColors.Border, RoundedCornerShape(7.dp))
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                listOf(CurveMode.POINT to "Kurva Titik", CurveMode.PARAMETRIC to "Parametrik").forEach { (modeOpt, lbl) ->
+                    val active = toneCurve.mode == modeOpt
+                    Text(
+                        text = lbl,
+                        color = if (active) BearColors.Background else BearColors.TextSecondary,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (active) BearColors.PrimaryCyan else Color.Transparent)
+                            .clickable {
+                                if (!active) {
+                                    currentOnStart?.invoke()
+                                    onChange(toneCurve.copy(mode = modeOpt))
+                                    currentOnEnd?.invoke("Mode $lbl")
+                                }
+                            }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    channelLabels.forEachIndexed { idx, label ->
-                        FilterChip(
-                            selected = activeChannel == idx,
-                            onClick = { activeChannel = idx },
-                            colors = neutralChipColors,
-                            label = {
-                                Text(
-                                    text = label,
-                                    fontSize = 11.sp,
-                                    color = if (activeChannel == idx) channelColors[idx] else BearColors.TextSecondary,
-                                    fontWeight = if (activeChannel == idx) FontWeight.SemiBold else FontWeight.Normal
-                                )
-                            }
-                        )
-                    }
-                }
-                if (onToggleCurvePick != null) {
+                if (toneCurve.mode == CurveMode.POINT && onToggleCurvePick != null) {
                     Text(
                         text = if (isCurvePickActive) "Aktif: Tarik" else "Tarik Foto",
                         color = if (isCurvePickActive) BearColors.Background else BearColors.PrimaryCyan,
@@ -221,62 +184,125 @@ fun ToneCurveView(
                             .background(if (isCurvePickActive) BearColors.PrimaryCyan else BearColors.SurfaceElevated)
                             .border(0.8.dp, if (isCurvePickActive) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
                             .clickable { onToggleCurvePick() }
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
+                Text(
+                    text = if (toneCurve.mode == CurveMode.POINT) "Reset ${channelLabels[activeChannel]}" else "Reset",
+                    color = BearColors.PrimaryCyan,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            currentOnStart?.invoke()
+                            if (toneCurve.mode == CurveMode.POINT) {
+                                updatePoints(listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)))
+                                selectedIndex = -1
+                                currentOnEnd?.invoke("Reset Kurva ${channelLabels[activeChannel]}")
+                            } else {
+                                onChange(toneCurve.copy(parametric = ParametricCurveState()))
+                                currentOnEnd?.invoke("Reset Kurva Parametrik")
+                            }
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                )
             }
+        }
 
-            // Readout presisi Lightroom (Masuk / Keluar 0-255) & tombol hapus titik terpilih
+        if (toneCurve.mode == CurveMode.POINT) {
+            Spacer(Modifier.height(6.dp))
+            // Baris 2: Pemilih Kanal (RGB | R | G | B) di kiri + Info Masuk/Keluar atau Hapus Titik di kanan
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val selPt = points.getOrNull(selectedIndex)
-                if (selPt != null) {
-                    val inVal = (selPt.x * 255f).roundToInt().coerceIn(0, 255)
-                    val outVal = (selPt.y * 255f).roundToInt().coerceIn(0, 255)
-                    Text(
-                        text = "Masuk: $inVal · Keluar: $outVal",
-                        color = BearColors.TextPrimary,
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                } else {
-                    Text(
-                        text = "Ketuk: tambah titik · 2× ketuk titik: hapus",
-                        color = BearColors.TextSecondary,
-                        fontSize = 10.sp
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    channelLabels.forEachIndexed { idx, label ->
+                        val active = activeChannel == idx
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) BearColors.CyanGlow else BearColors.SurfaceElevated)
+                                .border(
+                                    0.9.dp,
+                                    if (active) channelColors[idx].copy(alpha = 0.85f) else BearColors.Border,
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .clickable { activeChannel = idx }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(100.dp))
+                                    .background(channelColors[idx].copy(alpha = if (active) 1f else 0.72f))
+                            )
+                            Text(
+                                text = label,
+                                fontSize = 10.5.sp,
+                                color = if (active) channelColors[idx] else BearColors.TextSecondary,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
                 }
-                if (selectedIndex in 1 until points.lastIndex) {
-                    Text(
-                        text = "Hapus Titik",
-                        color = BearColors.Danger,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable { deleteInteriorPoint(selectedIndex) }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
+                val selPt = points.getOrNull(selectedIndex)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (selPt != null) {
+                        val inVal = (selPt.x * 255f).roundToInt().coerceIn(0, 255)
+                        val outVal = (selPt.y * 255f).roundToInt().coerceIn(0, 255)
+                        Text(
+                            text = "$inVal→$outVal",
+                            color = BearColors.TextPrimary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    } else {
+                        Text(
+                            text = "2× ketuk: hapus",
+                            color = BearColors.TextSecondary,
+                            fontSize = 9.5.sp
+                        )
+                    }
+                    if (selectedIndex in 1 until points.lastIndex) {
+                        Text(
+                            text = "Hapus",
+                            color = BearColors.Danger,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(BearColors.Danger.copy(alpha = 0.12f))
+                                .clickable { deleteInteriorPoint(selectedIndex) }
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
 
             val strokeColor = channelColors[activeChannel]
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(196.dp)
+                    .height(212.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(BearColors.Background)
                     .border(1.dp, BearColors.Border, RoundedCornerShape(10.dp))
                     .pointerInput(activeChannel) {
-                        val hitRadiusPx = 26.dp.toPx()
+                        val pad = 10.dp.toPx()
+                        val hitRadiusPx = 28.dp.toPx()
                         val doubleTapDistPx = 32.dp.toPx()
                         val slopPx = viewConfiguration.touchSlop
                         awaitEachGesture {
@@ -284,18 +310,18 @@ fun ToneCurveView(
                             down.consume()
                             val downPos = down.position
                             val nowMs = System.currentTimeMillis()
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            val h = size.height.toFloat().coerceAtLeast(1f)
-                            val downNx = (downPos.x / w).coerceIn(0f, 1f)
-                            val downNy = (1f - downPos.y / h).coerceIn(0f, 1f)
+                            val plotW = (size.width.toFloat() - pad * 2f).coerceAtLeast(1f)
+                            val plotH = (size.height.toFloat() - pad * 2f).coerceAtLeast(1f)
+                            val downNx = ((downPos.x - pad) / plotW).coerceIn(0f, 1f)
+                            val downNy = (1f - (downPos.y - pad) / plotH).coerceIn(0f, 1f)
 
                             val pts = currentPoints
-                            // Cari titik terdekat dalam radius layar (akurat di semua ukuran layar)
+                            // Cari titik terdekat dalam radius layar (dengan padding tepi sehingga ujung sudut mudah disentuh)
                             var nearestIdx = -1
                             var nearestDistPx = Float.MAX_VALUE
                             pts.forEachIndexed { idx, p ->
-                                val px = p.x * w
-                                val py = (1f - p.y) * h
+                                val px = pad + p.x * plotW
+                                val py = pad + (1f - p.y) * plotH
                                 val d = hypot(px - downPos.x, py - downPos.y)
                                 if (d < nearestDistPx) {
                                     nearestDistPx = d
@@ -312,7 +338,6 @@ fun ToneCurveView(
                                 lastTapTimeMs = 0L
                                 lastTapOffset = Offset.Unspecified
                                 draggingIndex = -1
-                                // Tunggu jari terangkat
                                 do {
                                     val ev = awaitPointerEvent()
                                     ev.changes.forEach { it.consume() }
@@ -334,7 +359,6 @@ fun ToneCurveView(
                                 selectedIndex = nearestIdx
                                 draggingIndex = nearestIdx
                             } else if (downNx <= 0.05f && localPts.isNotEmpty()) {
-                                // Langsung tangkap ujung shadow (x=0)
                                 activeIdx = 0
                                 selectedIndex = 0
                                 draggingIndex = 0
@@ -342,7 +366,6 @@ fun ToneCurveView(
                                 updatePoints(localPts.toList())
                                 mutated = true
                             } else if (downNx >= 0.95f && localPts.isNotEmpty()) {
-                                // Langsung tangkap ujung highlight (x=1)
                                 activeIdx = localPts.lastIndex
                                 selectedIndex = activeIdx
                                 draggingIndex = activeIdx
@@ -350,7 +373,6 @@ fun ToneCurveView(
                                 updatePoints(localPts.toList())
                                 mutated = true
                             } else if (localPts.size < 16) {
-                                // Tambah titik baru langsung di lokasi ketukan/seret ala Lightroom
                                 val safeX = downNx.coerceIn(0.04f, 0.96f)
                                 val closeIdx = localPts.indexOfFirst { abs(it.x - safeX) < 0.03f }
                                 if (closeIdx >= 0) {
@@ -384,8 +406,8 @@ fun ToneCurveView(
                                 val distFromDown = hypot(change.position.x - downPos.x, change.position.y - downPos.y)
                                 if (!moved && distFromDown > slopPx) moved = true
                                 if (moved && activeIdx in localPts.indices) {
-                                    val nx = (change.position.x / w).coerceIn(0f, 1f)
-                                    val ny = (1f - change.position.y / h).coerceIn(0f, 1f)
+                                    val nx = ((change.position.x - pad) / plotW).coerceIn(0f, 1f)
+                                    val ny = (1f - (change.position.y - pad) / plotH).coerceIn(0f, 1f)
                                     val clampedX = when (activeIdx) {
                                         0 -> 0f
                                         localPts.lastIndex -> 1f
@@ -408,38 +430,43 @@ fun ToneCurveView(
                         }
                     }
             ) {
-                val w = size.width
-                val h = size.height
+                val pad = 10.dp.toPx()
+                val w = (size.width - pad * 2f).coerceAtLeast(1f)
+                val h = (size.height - pad * 2f).coerceAtLeast(1f)
 
                 // Latar histogram halus ala Lightroom Mobile
                 activeHistBins?.let { bins ->
                     if (bins.size >= 4) {
                         val maxBin = bins.maxOrNull()?.takeIf { it > 0.001f } ?: 1f
                         val hPath = Path()
-                        hPath.moveTo(0f, h)
+                        hPath.moveTo(pad, pad + h)
                         for (i in bins.indices) {
-                            val px = (i.toFloat() / (bins.size - 1)) * w
+                            val px = pad + (i.toFloat() / (bins.size - 1)) * w
                             val norm = (bins[i] / maxBin).coerceIn(0f, 1f)
-                            val py = h - norm * h * 0.88f
+                            val py = pad + h - norm * h * 0.88f
                             hPath.lineTo(px, py)
                         }
-                        hPath.lineTo(w, h)
+                        hPath.lineTo(pad + w, pad + h)
                         hPath.close()
                         drawPath(hPath, strokeColor.copy(alpha = 0.14f))
                     }
                 }
 
                 // Garis grid 4×4 presisi
-                for (i in 1..3) {
-                    val gridAlpha = if (i == 2) 0.55f else 0.30f
-                    drawLine(BearColors.Border.copy(alpha = gridAlpha), Offset(w * (i / 4f), 0f), Offset(w * (i / 4f), h), 1f)
-                    drawLine(BearColors.Border.copy(alpha = gridAlpha), Offset(0f, h * (i / 4f)), Offset(w, h * (i / 4f)), 1f)
+                for (i in 0..4) {
+                    val gridAlpha = when (i) {
+                        0, 4 -> 0.25f
+                        2 -> 0.55f
+                        else -> 0.30f
+                    }
+                    drawLine(BearColors.Border.copy(alpha = gridAlpha), Offset(pad + w * (i / 4f), pad), Offset(pad + w * (i / 4f), pad + h), 1f)
+                    drawLine(BearColors.Border.copy(alpha = gridAlpha), Offset(pad, pad + h * (i / 4f)), Offset(pad + w, pad + h * (i / 4f)), 1f)
                 }
                 // Garis diagonal netral referensi
                 drawLine(
                     color = BearColors.TextSecondary.copy(alpha = 0.35f),
-                    start = Offset(0f, h),
-                    end = Offset(w, 0f),
+                    start = Offset(pad, pad + h),
+                    end = Offset(pad + w, pad),
                     strokeWidth = 1.2f,
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
                 )
@@ -448,15 +475,15 @@ fun ToneCurveView(
                 val lut = ToneCurveMath.sampleChannelLut(points)
                 val path = Path()
                 for (i in 0 until 256) {
-                    val px = (i / 255f) * w
-                    val py = (1f - lut[i]) * h
+                    val px = pad + (i / 255f) * w
+                    val py = pad + (1f - lut[i]) * h
                     if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                 }
                 drawPath(path, strokeColor, style = Stroke(width = 2.8f))
 
                 // Titik kontrol ala Lightroom (cincin luar saat aktif/diseret)
                 points.forEachIndexed { idx, pt ->
-                    val center = Offset(pt.x * w, (1f - pt.y) * h)
+                    val center = Offset(pad + pt.x * w, pad + (1f - pt.y) * h)
                     val isActive = idx == draggingIndex || idx == selectedIndex
                     if (isActive) {
                         drawCircle(strokeColor.copy(alpha = 0.28f), radius = 14f, center = center)

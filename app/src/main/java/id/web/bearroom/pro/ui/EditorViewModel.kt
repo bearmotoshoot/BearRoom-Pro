@@ -42,6 +42,7 @@ import id.web.bearroom.pro.data.PresetItem
 import id.web.bearroom.pro.data.PresetRepository
 import id.web.bearroom.pro.data.SyncSelection
 import id.web.bearroom.pro.data.ToneCurveState
+import id.web.bearroom.pro.data.WatermarkMode
 import id.web.bearroom.pro.data.WorkspaceDraftStore
 import id.web.bearroom.pro.data.WorkspaceFilter
 import id.web.bearroom.pro.data.WorkspaceSortBy
@@ -206,6 +207,8 @@ data class EditorUiState(
     val gridFitMode: GridFitMode = GridFitMode.CROP,
     val isImporting: Boolean = false,
     val currentBitmap: Bitmap? = null,
+    val activeSourceWidthPx: Int = 0,
+    val activeSourceHeightPx: Int = 0,
     val presetThumbSource: Bitmap? = null,
     val maskAtlasBitmap: Bitmap? = null,
     val subjectMaskBitmap: Bitmap? = null,
@@ -851,6 +854,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val ctx = getApplication<Application>()
         loadBitmapJob?.cancel()
         loadBitmapJob = viewModelScope.launch(Dispatchers.IO) {
+            val orientation = runCatching {
+                ctx.contentResolver.openInputStream(photo.uri)?.use { es ->
+                    ExifInterface(es).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+            }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+            var srcW = 0
+            var srcH = 0
+            runCatching {
+                ctx.contentResolver.openInputStream(photo.uri)?.use { stream ->
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeStream(stream, null, boundsOpts)
+                    val swapAxes = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                        orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                        orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                        orientation == ExifInterface.ORIENTATION_TRANSVERSE
+                    srcW = if (swapAxes) boundsOpts.outHeight else boundsOpts.outWidth
+                    srcH = if (swapAxes) boundsOpts.outWidth else boundsOpts.outHeight
+                }
+            }
+
             val cachedFile = inpaintCacheFile(targetId)
             val bmp = if (cachedFile.exists() && photo.editState.inpaintVersion > 0) {
                 runCatching {
@@ -861,15 +888,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 null
             } ?: runCatching {
-                val orientation = runCatching {
-                    ctx.contentResolver.openInputStream(photo.uri)?.use { es ->
-                        ExifInterface(es).getAttributeInt(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL
-                        )
-                    }
-                }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
-
                 val raw = ctx.contentResolver.openInputStream(photo.uri)?.use { stream ->
                     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeStream(stream, null, opts)
@@ -899,6 +917,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 if (rotated !== raw) raw.recycle()
                 rotated
             }.getOrNull()
+
+            if (srcW <= 0 && bmp != null) {
+                srcW = bmp.width
+                srcH = bmp.height
+            }
 
             val loadedAtlas = runCatching {
                 val f = maskAtlasCacheFile(targetId)
@@ -930,6 +953,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         currentBitmap = bmp,
+                        activeSourceWidthPx = srcW,
+                        activeSourceHeightPx = srcH,
                         presetThumbSource = thumbSrc,
                         maskAtlasBitmap = loadedAtlas,
                         subjectMaskBitmap = loadedSubj
@@ -1037,6 +1062,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setTab(tab: EditorTab) {
         _uiState.update { it.copy(activeTab = tab, tapSelectActive = false, curvePickMode = false, wbPickMode = false, targetColorPickMode = false) }
+    }
+
+    fun cancelPickModes() {
+        _uiState.update { it.copy(tapSelectActive = false, curvePickMode = false, wbPickMode = false, targetColorPickMode = false) }
     }
 
     fun setLightSubTab(subTab: Int) {
@@ -1501,6 +1530,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (mode == LensBlurMode.AUTO_SUBJECT) {
             computeLensBlurSubjectMask()
         }
+    }
+
+    fun setLensBlurSubjectType(type: DetectedObjectType) {
+        updateEdit(recordHistory = true, historyLabel = "Subjek Blur: ${type.label}") {
+            it.copy(lensBlur = it.lensBlur.copy(mode = LensBlurMode.AUTO_SUBJECT, subjectType = type))
+        }
+        computeLensBlurSubjectMask()
     }
 
     fun computeLensBlurSubjectMask() {
@@ -2479,6 +2515,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateExportSettings(settings: ExportSettings) {
         _uiState.update { it.copy(exportSettings = settings) }
+    }
+
+    fun setWatermarkLogoUri(uri: Uri?) {
+        _uiState.update { s ->
+            val cur = s.exportSettings.watermark
+            val nextMode = if (uri != null && cur.mode == WatermarkMode.NONE) WatermarkMode.LOGO else cur.mode
+            s.copy(exportSettings = s.exportSettings.copy(watermark = cur.copy(mode = nextMode, logoUri = uri?.toString())))
+        }
     }
 
     fun togglePauseExport() {

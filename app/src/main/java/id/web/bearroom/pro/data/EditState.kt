@@ -443,7 +443,7 @@ enum class ColorSpaceOption(val label: String) {
 
 @Serializable
 enum class ExportSizePreset(val label: String) {
-    MASTER("Master 24MP"),
+    MASTER("Resolusi Penuh"),
     IG_4_5("IG 4:5"),
     STORY_9_16("Story 9:16"),
     WA_LIGHT("WA Ringan"),

@@ -1,5 +1,7 @@
 package id.web.bearroom.pro.ui
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -109,8 +111,18 @@ fun WorkspaceScreen(
     var showDateMenu by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmPurgeRejected by remember { mutableStateOf(false) }
+    var confirmExitApp by remember { mutableStateOf(false) }
     var swipeDragX by remember { mutableFloatStateOf(0f) }
     var swipeDragY by remember { mutableFloatStateOf(0f) }
+
+    BackHandler(enabled = !state.settingsOpen && !state.showExportSheet) {
+        when {
+            state.cullingMode -> viewModel.closeCullingMode()
+            state.selectionMode -> viewModel.toggleSelectionMode()
+            confirmExitApp -> confirmExitApp = false
+            else -> confirmExitApp = true
+        }
+    }
 
     val visibleItems = state.visibleWorkspacePhotos
     val hasResumeTarget = state.lastEditedPhotoId != null && state.photos.any { it.id == state.lastEditedPhotoId }
@@ -874,6 +886,42 @@ fun WorkspaceScreen(
             onRestoreDraft = viewModel::restoreFromDocuments,
             onClearCache = viewModel::clearCache,
             onDismiss = { viewModel.setSettingsOpen(false) }
+        )
+    }
+
+    if (confirmExitApp) {
+        AlertDialog(
+            onDismissRequest = { confirmExitApp = false },
+            containerColor = BearColors.SurfaceElevated,
+            title = {
+                Text(
+                    "Keluar dari BearRoom Pro?",
+                    color = BearColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    "Semua foto yang sudah diimpor dan riwayat edit Anda tetap tersimpan.",
+                    color = BearColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmExitApp = false
+                        (context as? Activity)?.finish()
+                    }
+                ) {
+                    Text("Keluar", color = BearColors.Danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExitApp = false }) {
+                    Text("Batal", color = BearColors.TextSecondary)
+                }
+            }
         )
     }
 }

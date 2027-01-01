@@ -55,29 +55,31 @@ fun HistogramView(
             val lumBins = FloatArray(rBins.size) { i ->
                 (0.2126f * rBins[i] + 0.7152f * gBins.getOrElse(i) { 0f } + 0.0722f * bBins.getOrElse(i) { 0f })
             }
-            drawArea(rBins, Color(0xFFEF4444).copy(alpha = 0.35f))
-            drawArea(gBins, Color(0xFF22C55E).copy(alpha = 0.32f))
-            drawArea(bBins, Color(0xFF38BDF8).copy(alpha = 0.38f))
-            drawArea(lumBins, Color.White.copy(alpha = 0.25f))
+            drawArea(rBins, Color(0xFFE05252).copy(alpha = 0.46f))
+            drawArea(gBins, Color(0xFF4CC37A).copy(alpha = 0.42f))
+            drawArea(bBins, Color(0xFF4F8EF7).copy(alpha = 0.50f))
+            drawArea(lumBins, Color(0xFFE5E7EB).copy(alpha = 0.28f))
         }
 
-        // Segitiga peringatan Clipping Bayangan (kiri)
+        // Segitiga peringatan Clipping Bayangan (kiri — biru lembut ala Lightroom)
         Text(
             text = "▲",
             fontSize = 10.sp,
-            color = if (showShadowClip) BearColors.PrimaryCyan else BearColors.TextSecondary,
+            color = if (showShadowClip) Color(0xFF60A5FA) else BearColors.TextSecondary.copy(alpha = 0.65f),
             modifier = Modifier
                 .align(Alignment.TopStart)
+                .padding(1.dp)
                 .clickable { onToggleShadowClip() }
         )
 
-        // Segitiga peringatan Clipping Sorotan (kanan)
+        // Segitiga peringatan Clipping Sorotan (kanan — merah hangat ala Lightroom)
         Text(
             text = "▲",
             fontSize = 10.sp,
-            color = if (showHighlightClip) BearColors.Danger else BearColors.TextSecondary,
+            color = if (showHighlightClip) Color(0xFFEF4444) else BearColors.TextSecondary.copy(alpha = 0.65f),
             modifier = Modifier
                 .align(Alignment.TopEnd)
+                .padding(1.dp)
                 .clickable { onToggleHighlightClip() }
         )
     }

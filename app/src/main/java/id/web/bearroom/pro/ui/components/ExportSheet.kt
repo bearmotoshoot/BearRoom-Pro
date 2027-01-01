@@ -1,17 +1,29 @@
 package id.web.bearroom.pro.ui.components
 
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.LinearGradient
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Shader
 import android.os.Environment
 import android.os.StatFs
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -23,10 +35,16 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -37,10 +55,14 @@ import id.web.bearroom.pro.data.ExportSettings
 import id.web.bearroom.pro.data.ExportSizePreset
 import id.web.bearroom.pro.data.WatermarkMode
 import id.web.bearroom.pro.data.WatermarkPosition
+import id.web.bearroom.pro.engine.WatermarkRenderer
 import id.web.bearroom.pro.ui.theme.BearColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun ExportSheet(
@@ -50,9 +72,14 @@ fun ExportSheet(
     settings: ExportSettings,
     onSettingsChange: (ExportSettings) -> Unit,
     onPickOutputFolder: (() -> Unit)? = null,
+    onPickWatermarkLogo: (() -> Unit)? = null,
+    previewBitmap: Bitmap? = null,
+    sourceWidthPx: Int = 0,
+    sourceHeightPx: Int = 0,
     onExport: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val freeMb = remember {
         runCatching {
             val stat = StatFs(Environment.getExternalStorageDirectory().path)
@@ -69,6 +96,54 @@ fun ExportSheet(
             .replace("{NAMA}", "DSC04812")
             .replace("{URUT}", previewSeq)
             .replace("{TANGGAL}", dateStamp) + ".${settings.format.extension}"
+    }
+
+    // Siapkan kanvas pratinjau ukuran kecil agar live preview watermark responsif tanpa lag
+    val previewBaseBitmap = remember(previewBitmap) {
+        val src = previewBitmap?.takeIf { !it.isRecycled && it.width > 8 && it.height > 8 }
+        if (src != null) {
+            val maxW = 540
+            val scale = (maxW.toFloat() / maxOf(src.width, src.height)).coerceAtMost(1f)
+            val tw = (src.width * scale).roundToInt().coerceAtLeast(120)
+            val th = (src.height * scale).roundToInt().coerceAtLeast(90)
+            Bitmap.createScaledBitmap(src, tw, th, true)
+        } else {
+            val bw = 480
+            val bh = 300
+            Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { bmp ->
+                val c = AndroidCanvas(bmp)
+                val bgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        0f, 0f, bw.toFloat(), bh.toFloat(),
+                        intArrayOf(0xFF1F2937.toInt(), 0xFF334155.toInt(), 0xFF18181B.toInt()),
+                        null,
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                c.drawRect(0f, 0f, bw.toFloat(), bh.toFloat(), bgPaint)
+                val horizonPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = 0x33FFFFFF
+                    strokeWidth = 1.5f
+                }
+                c.drawLine(0f, bh * 0.62f, bw.toFloat(), bh * 0.62f, horizonPaint)
+            }
+        }
+    }
+
+    val renderedWatermarkPreview by produceState<Bitmap?>(
+        initialValue = null,
+        key1 = previewBaseBitmap,
+        key2 = settings.watermark
+    ) {
+        if (settings.watermark.mode == WatermarkMode.NONE) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            val copy = previewBaseBitmap.copy(Bitmap.Config.ARGB_8888, true)
+            WatermarkRenderer.apply(context, copy, settings.watermark)
+            copy
+        }
     }
 
     ModalBottomSheet(
@@ -115,7 +190,10 @@ fun ExportSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Resolusi Asli Penuh (24MP)", color = BearColors.TextPrimary, fontSize = 13.sp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Resolusi Penuh (Asli)", color = BearColors.TextPrimary, fontSize = 13.sp)
+                    Text("Ekspor 1:1 sesuai dimensi asli kamera tanpa resize", color = BearColors.TextSecondary, fontSize = 10.sp)
+                }
                 Switch(
                     checked = settings.originalResolution,
                     onCheckedChange = {
@@ -157,10 +235,29 @@ fun ExportSheet(
                 )
             }
 
-            // Estimasi ukuran file real-time + pengecekan sisa penyimpanan perangkat
-            val longEdge = if (settings.originalResolution) 6000 else settings.customLongEdgePx
-            val shortEdge = (longEdge * 2) / 3
-            val mp = (longEdge * shortEdge) / 1_000_000f
+            // Estimasi ukuran file real-time berdasarkan dimensi asli foto (atau sisi kustom)
+            val hasTrueSize = sourceWidthPx > 0 && sourceHeightPx > 0
+            val estW: Int
+            val estH: Int
+            if (settings.originalResolution) {
+                estW = if (hasTrueSize) sourceWidthPx else 4000
+                estH = if (hasTrueSize) sourceHeightPx else 3000
+            } else {
+                val targetLong = settings.customLongEdgePx
+                if (hasTrueSize) {
+                    if (sourceWidthPx >= sourceHeightPx) {
+                        estW = targetLong
+                        estH = (targetLong.toFloat() * sourceHeightPx / sourceWidthPx.coerceAtLeast(1)).roundToInt()
+                    } else {
+                        estH = targetLong
+                        estW = (targetLong.toFloat() * sourceWidthPx / sourceHeightPx.coerceAtLeast(1)).roundToInt()
+                    }
+                } else {
+                    estW = targetLong
+                    estH = (targetLong * 2) / 3
+                }
+            }
+            val mp = (estW.toLong() * estH.toLong()) / 1_000_000f
             val estMb = when (settings.format) {
                 ExportFormat.PNG -> mp * 2.1f
                 ExportFormat.WEBP -> mp * (0.08f + (settings.quality / 100f) * 0.24f)
@@ -172,7 +269,11 @@ fun ExportSheet(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = buildString {
-                        append("Estimasi: ≈ ${String.format(idLocale, "%.1f", estMb)} MB/foto · $longEdge × $shortEdge px")
+                        if (settings.originalResolution && !hasTrueSize) {
+                            append("Resolusi Penuh Asli · Estimasi ≈ ${String.format(idLocale, "%.1f", estMb)} MB/foto")
+                        } else {
+                            append("Estimasi: ≈ ${String.format(idLocale, "%.1f", estMb)} MB/foto · $estW × $estH px")
+                        }
                         if (isBatchMode && photoCount > 1) {
                             append(" · Total ≈ ${String.format(idLocale, "%.0f", totalEstMb)} MB")
                         }
@@ -334,8 +435,12 @@ fun ExportSheet(
                 )
             }
 
+            // Watermark & Live Preview ala Lightroom Mobile
             Text("Tanda Air (Watermark)", color = BearColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 WatermarkMode.entries.forEach { mode ->
                     FilterChip(
                         selected = settings.watermark.mode == mode,
@@ -345,22 +450,174 @@ fun ExportSheet(
                 }
             }
 
-            if (settings.watermark.mode == WatermarkMode.TEXT || settings.watermark.mode == WatermarkMode.TEXT_AND_LOGO) {
-                OutlinedTextField(
-                    value = settings.watermark.text,
-                    onValueChange = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(text = it))) },
-                    label = { Text("Teks Watermark") },
+            if (settings.watermark.mode != WatermarkMode.NONE) {
+                // Kotak Live Preview Watermark Real-Time
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(172.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BearColors.Background)
+                        .border(1.dp, BearColors.Border, RoundedCornerShape(10.dp))
+                ) {
+                    val bmpToShow = renderedWatermarkPreview?.takeIf { !it.isRecycled } ?: previewBaseBitmap
+                    Image(
+                        bitmap = bmpToShow.asImageBitmap(),
+                        contentDescription = "Pratinjau Watermark",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Text(
+                        text = "Pratinjau Langsung",
+                        color = BearColors.TextPrimary,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(BearColors.Background.copy(alpha = 0.76f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+
+                if (settings.watermark.mode == WatermarkMode.LOGO || settings.watermark.mode == WatermarkMode.TEXT_AND_LOGO) {
+                    if (onPickWatermarkLogo != null) {
+                        OutlinedButton(onClick = onPickWatermarkLogo, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = if (settings.watermark.logoUri.isNullOrBlank()) "Pilih File Logo PNG..." else "Ganti Logo PNG Terpilih",
+                                color = BearColors.PrimaryCyan,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+
+                if (settings.watermark.mode == WatermarkMode.TEXT || settings.watermark.mode == WatermarkMode.TEXT_AND_LOGO) {
+                    OutlinedTextField(
+                        value = settings.watermark.text,
+                        onValueChange = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(text = it))) },
+                        label = { Text("Teks Watermark") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    // Font & Warna & Bayangan
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf("sans" to "Sans", "serif" to "Serif", "mono" to "Mono").forEach { (key, lbl) ->
+                            FilterChip(
+                                selected = settings.watermark.fontFamily == key,
+                                onClick = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(fontFamily = key))) },
+                                label = { Text(lbl, fontSize = 10.5.sp) }
+                            )
+                        }
+                        listOf(
+                            0xFFFFFFFFL to "Putih",
+                            0xFF111827L to "Hitam",
+                            0xFFFACC15L to "Emas"
+                        ).forEach { (hex, lbl) ->
+                            FilterChip(
+                                selected = settings.watermark.textColorHex == hex,
+                                onClick = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(textColorHex = hex))) },
+                                label = { Text(lbl, fontSize = 10.5.sp) }
+                            )
+                        }
+                        FilterChip(
+                            selected = settings.watermark.dropShadow,
+                            onClick = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(dropShadow = !settings.watermark.dropShadow))) },
+                            label = { Text("Bayangan", fontSize = 10.5.sp) }
+                        )
+                    }
+                }
+
+                // Pemilih Posisi 9-Titik ala Lightroom + Diagonal
+                Text("Posisi Tanda Air", color = BearColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val anchorRows = listOf(
+                        listOf(WatermarkPosition.TOP_LEFT, WatermarkPosition.TOP_CENTER, WatermarkPosition.TOP_RIGHT),
+                        listOf(WatermarkPosition.CENTER_LEFT, WatermarkPosition.CENTER, WatermarkPosition.CENTER_RIGHT),
+                        listOf(WatermarkPosition.BOTTOM_LEFT, WatermarkPosition.BOTTOM_CENTER, WatermarkPosition.BOTTOM_RIGHT)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BearColors.Surface)
+                            .border(1.dp, BearColors.Border, RoundedCornerShape(8.dp))
+                            .padding(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        anchorRows.forEach { rowPositions ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                rowPositions.forEach { pos ->
+                                    val selected = settings.watermark.position == pos
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (selected) BearColors.PrimaryCyan else BearColors.SurfaceElevated)
+                                            .border(
+                                                0.8.dp,
+                                                if (selected) BearColors.PrimaryCyan else BearColors.Border,
+                                                RoundedCornerShape(4.dp)
+                                            )
+                                            .clickable {
+                                                onSettingsChange(settings.copy(watermark = settings.watermark.copy(position = pos)))
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(RoundedCornerShape(100.dp))
+                                                .background(if (selected) BearColors.Background else BearColors.TextSecondary)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FilterChip(
+                        selected = settings.watermark.position == WatermarkPosition.TILE_DIAGONAL,
+                        onClick = {
+                            val nextPos = if (settings.watermark.position == WatermarkPosition.TILE_DIAGONAL) {
+                                WatermarkPosition.BOTTOM_RIGHT
+                            } else {
+                                WatermarkPosition.TILE_DIAGONAL
+                            }
+                            onSettingsChange(settings.copy(watermark = settings.watermark.copy(position = nextPos)))
+                        },
+                        label = { Text("Pola Diagonal Berulang", fontSize = 11.sp) }
+                    )
+                }
+
+                PrecisionSlider(
+                    label = "Ukuran",
+                    value = settings.watermark.sizePercent,
+                    range = 5f..45f,
+                    unit = "%",
+                    defaultValue = 16f,
+                    onValueChange = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(sizePercent = it))) }
                 )
-                FilterChip(
-                    selected = settings.watermark.position == WatermarkPosition.TILE_DIAGONAL,
-                    onClick = {
-                        val nextPos = if (settings.watermark.position == WatermarkPosition.TILE_DIAGONAL) WatermarkPosition.BOTTOM_RIGHT else WatermarkPosition.TILE_DIAGONAL
-                        onSettingsChange(settings.copy(watermark = settings.watermark.copy(position = nextPos)))
-                    },
-                    label = { Text("Pola Diagonal Berulang") }
-                )
+                if (settings.watermark.position != WatermarkPosition.TILE_DIAGONAL) {
+                    PrecisionSlider(
+                        label = "Jarak Tepi (Margin)",
+                        value = settings.watermark.marginPercent,
+                        range = 0f..15f,
+                        unit = "%",
+                        defaultValue = 4f,
+                        onValueChange = { onSettingsChange(settings.copy(watermark = settings.watermark.copy(marginPercent = it))) }
+                    )
+                }
                 PrecisionSlider(
                     label = "Opasitas",
                     value = settings.watermark.opacityPercent,

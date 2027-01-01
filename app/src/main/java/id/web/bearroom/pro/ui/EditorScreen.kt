@@ -5,6 +5,7 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint as AndroidPaint
 import android.opengl.GLSurfaceView
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -173,7 +174,8 @@ import kotlin.math.roundToInt
 fun EditorScreen(
     viewModel: EditorViewModel,
     onPickOutputFolder: (() -> Unit)? = null,
-    onImportXmpPreset: (() -> Unit)? = null
+    onImportXmpPreset: (() -> Unit)? = null,
+    onPickWatermarkLogo: (() -> Unit)? = null
 ) {
     val state by viewModel.uiState.collectAsState()
     val renderer = remember { GlPhotoRenderer() }
@@ -302,6 +304,31 @@ fun EditorScreen(
         glViewRef?.requestRender()
     }
 
+    val isExpandedDrawer = (state.activeTab == EditorTab.LIGHT && state.lightSubTab == 1) ||
+        (state.activeTab == EditorTab.COLOR && state.colorSubTab == 2)
+
+    BackHandler(
+        enabled = !state.showExportSheet &&
+            !state.showSyncDialog &&
+            !state.showObjectPicker &&
+            !state.showHistoryDialog &&
+            !state.settingsOpen &&
+            !confirmResetAll
+    ) {
+        when {
+            showOverflowMenu -> showOverflowMenu = false
+            state.wbPickMode || state.targetColorPickMode || state.curvePickMode || state.tapSelectActive -> {
+                viewModel.cancelPickModes()
+            }
+            state.activeTab == EditorTab.CROP -> {
+                viewModel.updateEdit { it.copy(crop = cropBeforeSnapshot) }
+                zoom = 1f; panX = 0f; panY = 0f
+                viewModel.backToWorkspace()
+            }
+            else -> viewModel.backToWorkspace()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -309,7 +336,7 @@ fun EditorScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Bilah Atas ala Lightroom Mobile (Kiri: Kembali + Info Foto, Kanan: Undo, Redo, Ekspor, Menu)
+        // Bilah Atas ala Lightroom Mobile (Kiri: Kembali + Info EXIF, Kanan: Undo, Redo, Ekspor, Menu; nama file tampil di kiri atas foto)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -319,34 +346,18 @@ fun EditorScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = { viewModel.backToWorkspace() }) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Ruang Kerja", tint = BearColors.TextPrimary)
                 }
-                state.activePhoto?.let { active ->
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { viewModel.toggleInfoOverlay() }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = active.displayName,
-                            color = BearColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
+                if (state.activePhoto != null) {
+                    IconButton(onClick = { viewModel.toggleInfoOverlay() }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             Icons.Outlined.Info,
                             "Info EXIF",
                             tint = if (state.showInfoOverlay) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
@@ -446,11 +457,11 @@ fun EditorScreen(
             }
         }
 
-        // Kanvas Tengah (~60% tinggi layar, atau 100% penuh saat alat disembunyikan)
+        // Kanvas Tengah (~60% tinggi layar, menyesuaikan saat Kurva/Grading dibuka, atau 100% penuh saat alat disembunyikan)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(if (toolsHidden) 1f else 0.60f)
+                .weight(if (toolsHidden) 1f else if (isExpandedDrawer) 0.45f else 0.60f)
                 .background(BearColors.Background)
                 .onSizeChanged { canvasSize = it }
                 .pointerInput(state.activeTab, state.healMode, state.wbPickMode, state.targetColorPickMode, state.curvePickMode, state.tapSelectActive) {
@@ -1418,13 +1429,37 @@ fun EditorScreen(
                 }
             }
 
-            // Kartu Info EXIF Ringkas (hanya tampil saat tombol (i) di bilah atas diketuk)
+            // Nama File Ringkas di Pojok Kiri Atas Foto (supaya header atas lega ala Lightroom)
+            state.activePhoto?.let { active ->
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(BearColors.Background.copy(alpha = 0.66f))
+                        .border(0.6.dp, BearColors.Border.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                        .clickable { viewModel.toggleInfoOverlay() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = active.displayName,
+                        color = BearColors.TextPrimary.copy(alpha = 0.90f),
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // Kartu Info EXIF Ringkas (muncul tepat di bawah nama file saat tombol (i) atau nama file diketuk)
             if (state.showInfoOverlay) Isolate {
                 val info = state.activePhotoExifInfo
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp)
+                        .padding(start = 10.dp, top = 38.dp, end = 10.dp)
                         .width(210.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(BearColors.Background.copy(alpha = 0.92f))
@@ -1595,7 +1630,7 @@ fun EditorScreen(
         if (!toolsHidden) Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.38f)
+                .weight(if (isExpandedDrawer) 0.55f else 0.38f)
                 .background(BearColors.Surface)
         ) {
             LrDivider()
@@ -1626,8 +1661,8 @@ fun EditorScreen(
                 }
             }
 
-            // Header ringkas ala Lightroom Mobile (Judul Tab di kiri, Reset di kanan bila ada perubahan)
-            if (state.activeTab != EditorTab.CROP && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.MASKING) {
+            // Header ringkas ala Lightroom Mobile (disembunyikan pada Kurva agar area kanvas kurva lega)
+            if (state.activeTab != EditorTab.CROP && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.MASKING && !(state.activeTab == EditorTab.LIGHT && state.lightSubTab == 1)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1951,12 +1986,19 @@ fun EditorScreen(
                         PrecisionSlider("Noise Warna", edit.noiseColor, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseColor = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Noise Warna") })
                     }
                     EditorTab.MASKING -> Isolate {
+                        val isOnlineAi = state.aiConfig.mode == AiEngineMode.ONLINE
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Button(
                                     onClick = { viewModel.openObjectDetection(MaskOperation.ADD) },
                                     colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
@@ -1994,6 +2036,20 @@ fun EditorScreen(
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (isOnlineAi) "Online AI" else "Offline",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isOnlineAi) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isOnlineAi) BearColors.CyanGlow else BearColors.SurfaceElevated)
+                                        .border(0.8.dp, if (isOnlineAi) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            viewModel.setAiMode(if (isOnlineAi) AiEngineMode.OFFLINE else AiEngineMode.ONLINE)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
                                 if (edit.masks.isNotEmpty()) {
                                     Text(
                                         text = "Reset",
@@ -2020,7 +2076,18 @@ fun EditorScreen(
                         LrDivider()
 
                         if (edit.masks.isEmpty()) {
-                            LrSectionLabel("Pilih Otomatis AI (${state.segmentBackend})")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                LrSectionLabel("Pilih Otomatis AI (${state.segmentBackend})")
+                                Text(
+                                    text = if (isOnlineAi) "Online Gemini" else "Offline YOLO",
+                                    fontSize = 10.sp,
+                                    color = if (isOnlineAi) BearColors.PrimaryCyan else BearColors.TextSecondary
+                                )
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2196,6 +2263,7 @@ fun EditorScreen(
                     }
                     EditorTab.LENS_BLUR -> Isolate {
                         val isEnabled = edit.lensBlur.mode != LensBlurMode.OFF
+                        val isOnlineAi = state.aiConfig.mode == AiEngineMode.ONLINE
                         val lrSwitchColors = SwitchDefaults.colors(
                             checkedThumbColor = BearColors.Background,
                             checkedTrackColor = BearColors.PrimaryCyan,
@@ -2235,14 +2303,84 @@ fun EditorScreen(
                                 LensBlurMode.RADIAL to "Radial",
                                 LensBlurMode.TILT_SHIFT to "Tilt-Shift"
                             )
-                            LrSubTabRow(
-                                tabs = activeModes.map { it.second },
-                                selectedIndex = activeModes.indexOfFirst { it.first == edit.lensBlur.mode }.coerceAtLeast(0),
-                                onSelect = { idx ->
-                                    lastBlurMode = activeModes[idx].first
-                                    viewModel.setLensBlurMode(activeModes[idx].first)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                LrSubTabRow(
+                                    tabs = activeModes.map { it.second },
+                                    selectedIndex = activeModes.indexOfFirst { it.first == edit.lensBlur.mode }.coerceAtLeast(0),
+                                    onSelect = { idx ->
+                                        lastBlurMode = activeModes[idx].first
+                                        viewModel.setLensBlurMode(activeModes[idx].first)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = if (isOnlineAi) "Online Gemini" else "Offline YOLO",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isOnlineAi) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isOnlineAi) BearColors.CyanGlow else BearColors.SurfaceElevated)
+                                        .border(0.8.dp, if (isOnlineAi) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            viewModel.setAiMode(if (isOnlineAi) AiEngineMode.OFFLINE else AiEngineMode.ONLINE)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                            if (edit.lensBlur.mode == LensBlurMode.AUTO_SUBJECT) {
+                                // Pemilihan Objek AI diletakkan di ATAS agar cepat dijangkau ala Lightroom
+                                LrDivider()
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    LrSectionLabel("Pemilihan Objek AI (${state.segmentBackend})")
+                                    Text(
+                                        text = "Perbarui AI",
+                                        color = BearColors.Background,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(BearColors.PrimaryCyan)
+                                            .clickable { viewModel.computeLensBlurSubjectMask() }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
                                 }
-                            )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        DetectedObjectType.FULL_SUBJECT to "Subjek",
+                                        DetectedObjectType.PERSON to "Orang",
+                                        DetectedObjectType.SKY to "Langit",
+                                        DetectedObjectType.BACKGROUND to "Latar"
+                                    ).forEach { (subjType, lbl) ->
+                                        val sel = edit.lensBlur.subjectType == subjType
+                                        Text(
+                                            text = lbl,
+                                            color = if (sel) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (sel) BearColors.CyanGlow else BearColors.SurfaceElevated)
+                                                .border(0.8.dp, if (sel) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                                                .clickable { viewModel.setLensBlurSubjectType(subjType) }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
+                            }
                             LrDivider()
                             PrecisionSlider(
                                 "Kekuatan Blur",
@@ -2337,19 +2475,6 @@ fun EditorScreen(
                                     },
                                     colors = lrSwitchColors
                                 )
-                            }
-                            if (edit.lensBlur.mode == LensBlurMode.AUTO_SUBJECT) {
-                                Button(
-                                    onClick = { viewModel.computeLensBlurSubjectMask() },
-                                    colors = ButtonDefaults.buttonColors(containerColor = BearColors.SurfaceElevated),
-                                    shape = RoundedCornerShape(7.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(34.dp)
-                                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(7.dp))
-                                ) {
-                                    Text("Perbarui Subjek AI", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
                             }
                         }
                     }
@@ -2960,12 +3085,33 @@ fun EditorScreen(
                             )
                         }
                     }
-                    Text(
-                        "Smart Object Finder (Gemini 3.5 Flash Lite)",
-                        color = BearColors.PrimaryCyan,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    val isPickerOnline = state.aiConfig.mode == AiEngineMode.ONLINE
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Smart Object Finder",
+                            color = BearColors.PrimaryCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (isPickerOnline) "Online Gemini" else "Offline YOLO",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isPickerOnline) BearColors.PrimaryCyan else BearColors.TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isPickerOnline) BearColors.CyanGlow else BearColors.Surface)
+                                .border(0.8.dp, if (isPickerOnline) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                                .clickable {
+                                    viewModel.setAiMode(if (isPickerOnline) AiEngineMode.OFFLINE else AiEngineMode.ONLINE)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3037,6 +3183,10 @@ fun EditorScreen(
             settings = state.exportSettings,
             onSettingsChange = viewModel::updateExportSettings,
             onPickOutputFolder = onPickOutputFolder,
+            onPickWatermarkLogo = onPickWatermarkLogo,
+            previewBitmap = if (!state.exportBatchMode) (state.currentBitmap ?: state.presetThumbSource) else null,
+            sourceWidthPx = if (!state.exportBatchMode) state.activeSourceWidthPx else 0,
+            sourceHeightPx = if (!state.exportBatchMode) state.activeSourceHeightPx else 0,
             onExport = viewModel::startExport,
             onDismiss = viewModel::dismissExportSheet
         )

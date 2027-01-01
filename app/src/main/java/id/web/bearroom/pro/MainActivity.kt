@@ -89,6 +89,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Pemilih logo PNG untuk watermark ekspor
+    private val pickWatermarkLogo = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            viewModel.setWatermarkLogoUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -130,6 +145,7 @@ class MainActivity : ComponentActivity() {
                                 settings = state.exportSettings,
                                 onSettingsChange = viewModel::updateExportSettings,
                                 onPickOutputFolder = { pickOutputFolder.launch(null) },
+                                onPickWatermarkLogo = { pickWatermarkLogo.launch(arrayOf("image/*")) },
                                 onExport = viewModel::startExport,
                                 onDismiss = viewModel::dismissExportSheet
                             )
@@ -139,7 +155,8 @@ class MainActivity : ComponentActivity() {
                         EditorScreen(
                             viewModel = viewModel,
                             onPickOutputFolder = { pickOutputFolder.launch(null) },
-                            onImportXmpPreset = { pickXmpPreset.launch(arrayOf("*/*")) }
+                            onImportXmpPreset = { pickXmpPreset.launch(arrayOf("*/*")) },
+                            onPickWatermarkLogo = { pickWatermarkLogo.launch(arrayOf("image/*")) }
                         )
                     }
                 }
