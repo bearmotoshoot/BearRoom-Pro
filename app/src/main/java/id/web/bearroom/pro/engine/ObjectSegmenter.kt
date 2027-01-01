@@ -21,6 +21,7 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Segmentasi objek offline berbasis YOLOv8n-Seg ONNX (`assets/models/yolov8n-seg.onnx`, ~13 MB).
@@ -33,6 +34,13 @@ class ObjectSegmenter(private val context: Context) {
     private var ortSession: OrtSession? = null
     var activeBackend: String = "Segmentasi Heuristik Cerdas"
         private set
+
+    /** Pesan kegagalan segmentasi terakhir; null jika berhasil. */
+    var lastError: String? = null
+        private set
+
+    private class Letterbox(val scale: Float, val newW: Int, val newH: Int, val padX: Int, val padY: Int)
+    private class Inference(val detections: List<Detection>, val protos: Array<Array<FloatArray>>, val box: Letterbox)
 
     private data class Detection(
         val classId: Int,
@@ -53,43 +61,35 @@ class ObjectSegmenter(private val context: Context) {
 
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         if (ortSession != null) return@withContext true
-        val exists = runCatching {
-            context.assets.open(MODEL_ASSET_PATH).use { true }
-        }.getOrDefault(false)
-
-        if (!exists) {
-            activeBackend = "Segmentasi Cerdas Offline (yolov8n-seg.onnx tidak ditemukan)"
-            return@withContext false
-        }
-
-        val cachedModel = File(context.filesDir, "yolov8n-seg.onnx")
-        if (!cachedModel.exists() || cachedModel.length() < 1024L * 1024L) {
-            runCatching {
-                context.assets.open(MODEL_ASSET_PATH).use { inp ->
-                    cachedModel.outputStream().use { out -> inp.copyTo(out) }
-                }
-            }.onFailure {
-                activeBackend = "Segmentasi Cerdas Offline"
-                return@withContext false
-            }
-        }
-
-        return@withContext runCatching {
+        runCatching {
+            // Dibaca utuh dari assets agar tidak memakai salinan cache yang mungkin rusak
+            val model = context.assets.open(MODEL_ASSET_PATH).use { it.readBytes() }
             val env = OrtEnvironment.getEnvironment()
-            val opts = OrtSession.SessionOptions().apply {
+            fun options(xnnpack: Boolean) = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
-                runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
+                if (xnnpack) addXnnpack(mapOf("intra_op_num_threads" to "4"))
             }
             ortEnv = env
-            ortSession = env.createSession(cachedModel.absolutePath, opts)
+            ortSession = runCatching { env.createSession(model, options(true)) }
+                .getOrElse { env.createSession(model, options(false)) }
             activeBackend = "YOLOv8n-Seg AI Offline"
             true
         }.getOrElse {
-            activeBackend = "Segmentasi Cerdas Offline"
+            fail("Model gagal dimuat", it)
             false
         }
     }
+
+    private fun fail(stage: String, error: Throwable? = null) {
+        val detail = error?.let { ": ${it.javaClass.simpleName} ${it.message.orEmpty().take(160)}" }.orEmpty()
+        lastError = stage + detail
+        activeBackend = "Segmentasi gagal"
+        android.util.Log.e("ObjectSegmenter", stage, error)
+    }
+
+    private fun emptyMask(source: Bitmap): Bitmap =
+        Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
 
     /**
      * Menghasilkan bitmap mask ARGB (alpha 0..255) berukuran sama dengan [source].
@@ -104,6 +104,7 @@ class ObjectSegmenter(private val context: Context) {
         useOnline: Boolean = false,
         geminiKeys: List<IndexedApiKey> = emptyList()
     ): Bitmap = withContext(Dispatchers.Default) {
+        lastError = null
         if (useOnline && geminiKeys.isNotEmpty() && CloudAiClient.isNetworkConnected(context)) {
             val query = when (type) {
                 DetectedObjectType.FULL_SUBJECT -> "main foreground subject (person, vehicle, animal, or primary focal object)"
@@ -134,20 +135,16 @@ class ObjectSegmenter(private val context: Context) {
             }
         }
 
+        lastError = null
         if (type == DetectedObjectType.SKY) {
             activeBackend = "Deteksi Langit Offline"
             return@withContext generateSkyMask(source)
         }
-        if (initialize() && ortSession != null && ortEnv != null) {
-            activeBackend = "YOLOv8n-Seg AI Offline"
-            runCatching {
-                runYoloSegInference(source, type, tapX, tapY)
-            }.getOrElse {
-                generateFallbackMask(source, type, tapX, tapY)
-            }
-        } else {
-            activeBackend = "Segmentasi Cerdas Offline"
-            generateFallbackMask(source, type, tapX, tapY)
+        if (!initialize()) return@withContext emptyMask(source)
+        activeBackend = "YOLOv8n-Seg AI Offline"
+        runCatching { runYoloSegInference(source, type, tapX, tapY) }.getOrElse {
+            fail("Inferensi YOLO gagal", it)
+            emptyMask(source)
         }
     }
 
@@ -235,139 +232,52 @@ class ObjectSegmenter(private val context: Context) {
     }
 
     /**
-     * Mengonversi bounding box dari Gemini 3.5 Flash Lite menjadi mask organik tajam:
-     * mencocokkan dengan instance mask YOLOv8n-Seg jika tersedia, atau memakai ekstraksi kontras-tepi lokal.
+     * Gemini hanya memberi kotak. Bentuk objek diambil dari instance mask YOLO
+     * yang sebagian besar areanya berada di dalam kotak tersebut.
      */
     private suspend fun refineBoxesToMask(
         source: Bitmap,
         boxes: List<NormalizedBox>,
         invert: Boolean
-    ): Bitmap {
-        val w = source.width
-        val h = source.height
-        val combinedAlpha = FloatArray(w * h)
-
-        val yoloResult = if (initialize() && ortSession != null && ortEnv != null) {
-            runCatching { runYoloInferenceRaw(source) }.getOrNull()
-        } else null
-
-        val srcPixels = IntArray(w * h)
-        source.getPixels(srcPixels, 0, w, 0, 0, w, h)
-
-        for (box in boxes) {
-            val matchedYolo = yoloResult?.let { (dets, protos) ->
-                if (dets.isEmpty() || protos.isEmpty()) null
-                else {
-                    val bx1 = box.xmin * INPUT_SIZE
-                    val by1 = box.ymin * INPUT_SIZE
-                    val bx2 = box.xmax * INPUT_SIZE
-                    val by2 = box.ymax * INPUT_SIZE
-                    val best = dets.maxByOrNull { d ->
-                        val ix1 = max(bx1, d.x1)
-                        val iy1 = max(by1, d.y1)
-                        val ix2 = min(bx2, d.x2)
-                        val iy2 = min(by2, d.y2)
-                        val inter = max(0f, ix2 - ix1) * max(0f, iy2 - iy1)
-                        val areaA = (bx2 - bx1) * (by2 - by1)
-                        val areaB = (d.x2 - d.x1) * (d.y2 - d.y1)
-                        inter / (areaA + areaB - inter).coerceAtLeast(1e-5f)
-                    }
-                    if (best != null) {
-                        val ix1 = max(bx1, best.x1)
-                        val iy1 = max(by1, best.y1)
-                        val ix2 = min(bx2, best.x2)
-                        val iy2 = min(by2, best.y2)
-                        val inter = max(0f, ix2 - ix1) * max(0f, iy2 - iy1)
-                        val boxArea = ((bx2 - bx1) * (by2 - by1)).coerceAtLeast(1f)
-                        if (inter / boxArea > 0.35f) {
-                            val m160 = decodeMergedMask160(listOf(best), protos, invert = false)
-                            val scaled = Bitmap.createScaledBitmap(m160, w, h, true)
-                            m160.recycle()
-                            scaled
-                        } else null
-                    } else null
-                }
-            }
-
-            if (matchedYolo != null) {
-                val mPx = IntArray(w * h)
-                matchedYolo.getPixels(mPx, 0, w, 0, 0, w, h)
-                matchedYolo.recycle()
-                for (i in combinedAlpha.indices) {
-                    val a = Color.alpha(mPx[i]) / 255f
-                    if (a > combinedAlpha[i]) combinedAlpha[i] = a
-                }
-            } else {
-                // Ekstraksi foreground berbasis kontras warna tepi kotak + soft elliptical prior
-                val x1 = (box.xmin * w).toInt().coerceIn(0, w - 1)
-                val y1 = (box.ymin * h).toInt().coerceIn(0, h - 1)
-                val x2 = (box.xmax * w).toInt().coerceIn(x1 + 1, w)
-                val y2 = (box.ymax * h).toInt().coerceIn(y1 + 1, h)
-
-                var bgR = 0f
-                var bgG = 0f
-                var bgB = 0f
-                var bgCount = 0
-                for (x in x1 until x2 step 2) {
-                    val cTop = srcPixels[y1 * w + x]
-                    val cBot = srcPixels[(y2 - 1) * w + x]
-                    bgR += Color.red(cTop) + Color.red(cBot)
-                    bgG += Color.green(cTop) + Color.green(cBot)
-                    bgB += Color.blue(cTop) + Color.blue(cBot)
-                    bgCount += 2
-                }
-                for (y in y1 until y2 step 2) {
-                    val cLeft = srcPixels[y * w + x1]
-                    val cRight = srcPixels[y * w + (x2 - 1)]
-                    bgR += Color.red(cLeft) + Color.red(cRight)
-                    bgG += Color.green(cLeft) + Color.green(cRight)
-                    bgB += Color.blue(cLeft) + Color.blue(cRight)
-                    bgCount += 2
-                }
-                val div = bgCount.coerceAtLeast(1).toFloat()
-                bgR /= div; bgG /= div; bgB /= div
-
-                val cx = (x1 + x2) * 0.5f
-                val cy = (y1 + y2) * 0.5f
-                val rx = ((x2 - x1) * 0.52f).coerceAtLeast(1f)
-                val ry = ((y2 - y1) * 0.52f).coerceAtLeast(1f)
-
-                for (y in y1 until y2) {
-                    val dy = (y - cy) / ry
-                    for (x in x1 until x2) {
-                        val dx = (x - cx) / rx
-                        val radial = hypot(dx, dy)
-                        if (radial > 1.15f) continue
-                        val c = srcPixels[y * w + x]
-                        val dr = Color.red(c) - bgR
-                        val dg = Color.green(c) - bgG
-                        val db = Color.blue(c) - bgB
-                        val colorDiff = hypot(dr, hypot(dg, db)) / 255f
-                        val spatialWeight = (1f - (radial / 1.15f)).coerceIn(0f, 1f)
-                        val fgScore = (colorDiff * 2.1f * 0.65f + spatialWeight * 0.72f)
-                        val prob = ((fgScore - 0.30f) / 0.25f).coerceIn(0f, 1f)
-                        val idx = y * w + x
-                        if (prob > combinedAlpha[idx]) combinedAlpha[idx] = prob
-                    }
-                }
+    ): Bitmap? {
+        if (!initialize()) return null
+        val inf = runCatching { runYoloInferenceRaw(source) }
+            .getOrElse { fail("Inferensi YOLO gagal", it); return null }
+        val lb = inf.box
+        val chosen = inf.detections.filter { d ->
+            boxes.any { b ->
+                val bx1 = b.xmin * lb.newW + lb.padX
+                val by1 = b.ymin * lb.newH + lb.padY
+                val bx2 = b.xmax * lb.newW + lb.padX
+                val by2 = b.ymax * lb.newH + lb.padY
+                val inter = max(0f, min(bx2, d.x2) - max(bx1, d.x1)) *
+                    max(0f, min(by2, d.y2) - max(by1, d.y1))
+                inter / ((d.x2 - d.x1) * (d.y2 - d.y1)).coerceAtLeast(1f) > 0.6f
             }
         }
-
-        val outPixels = IntArray(w * h)
-        for (i in outPixels.indices) {
-            val a = ((if (invert) 1f - combinedAlpha[i] else combinedAlpha[i]) * 255f).toInt().coerceIn(0, 255)
-            outPixels[i] = Color.argb(a, 255, 255, 255)
-        }
-        return Bitmap.createBitmap(outPixels, w, h, Bitmap.Config.ARGB_8888)
+        if (chosen.isEmpty()) return null
+        return decodeMask(source, inf, chosen, invert)
     }
 
-    private fun runYoloInferenceRaw(source: Bitmap): Pair<List<Detection>, Array<Array<FloatArray>>> {
+    /** Letterbox: rasio asli dipertahankan, sisa kanvas 640x640 diisi abu-abu. */
+    private fun runYoloInferenceRaw(source: Bitmap): Inference {
         val env = ortEnv!!
         val session = ortSession!!
-        val scaled = Bitmap.createScaledBitmap(source, INPUT_SIZE, INPUT_SIZE, true)
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-        scaled.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+        val scale = min(INPUT_SIZE.toFloat() / source.width, INPUT_SIZE.toFloat() / source.height)
+        val newW = (source.width * scale).roundToInt().coerceIn(1, INPUT_SIZE)
+        val newH = (source.height * scale).roundToInt().coerceIn(1, INPUT_SIZE)
+        val lb = Letterbox(scale, newW, newH, (INPUT_SIZE - newW) / 2, (INPUT_SIZE - newH) / 2)
+
+        val input = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
+        Canvas(input).apply {
+            drawColor(Color.rgb(114, 114, 114))
+            val dst = RectF(lb.padX.toFloat(), lb.padY.toFloat(), (lb.padX + newW).toFloat(), (lb.padY + newH).toFloat())
+            drawBitmap(source, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+        }
         val plane = INPUT_SIZE * INPUT_SIZE
+        val pixels = IntArray(plane)
+        input.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+        input.recycle()
         val data = FloatArray(3 * plane)
         for (i in 0 until plane) {
             val c = pixels[i]
@@ -375,43 +285,25 @@ class ObjectSegmenter(private val context: Context) {
             data[plane + i] = Color.green(c) / 255f
             data[2 * plane + i] = Color.blue(c) / 255f
         }
-        scaled.recycle()
 
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(data),
-            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
-        )
-
-        var detections: List<Detection> = emptyList()
-        var protos: Array<Array<FloatArray>> = emptyArray()
-
-        tensor.use { t ->
-            session.run(mapOf(session.inputNames.first() to t)).use { result ->
-                @Suppress("UNCHECKED_CAST")
-                var detRaw: Array<FloatArray>? = null
+        var detRaw: Array<FloatArray>? = null
+        var protos: Array<Array<FloatArray>>? = null
+        val shape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { tensor ->
+            session.run(mapOf(session.inputNames.first() to tensor)).use { result ->
                 for (i in 0 until result.size()) {
-                    val v = result[i].value
-                    if (v is Array<*> && v.isNotEmpty()) {
-                        val inner = v[0]
-                        if (inner is Array<*> && inner.isNotEmpty()) {
-                            val firstElem = inner[0]
-                            if (firstElem is FloatArray) {
-                                @Suppress("UNCHECKED_CAST")
-                                detRaw = inner as Array<FloatArray>
-                            } else if (firstElem is Array<*>) {
-                                @Suppress("UNCHECKED_CAST")
-                                protos = inner as Array<Array<FloatArray>>
-                            }
-                        }
+                    val inner = (result[i].value as? Array<*>)?.firstOrNull() as? Array<*> ?: continue
+                    @Suppress("UNCHECKED_CAST")
+                    when (inner.firstOrNull()) {
+                        is FloatArray -> detRaw = inner as Array<FloatArray>
+                        is Array<*> -> protos = inner as Array<Array<FloatArray>>
                     }
-                }
-                if (detRaw != null) {
-                    detections = parseYoloDetections(detRaw)
                 }
             }
         }
-        return detections to protos
+        val det = checkNotNull(detRaw) { "Output deteksi tidak dikenali" }
+        val proto = checkNotNull(protos) { "Output prototype mask tidak ada" }
+        return Inference(parseYoloDetections(det), proto, lb)
     }
 
     private fun parseYoloDetections(det: Array<FloatArray>): List<Detection> {
@@ -492,104 +384,214 @@ class ObjectSegmenter(private val context: Context) {
         tapX: Float,
         tapY: Float
     ): Bitmap {
-        val (detections, protos) = runYoloInferenceRaw(source)
-        if (detections.isEmpty() || protos.isEmpty()) {
-            return generateFallbackMask(source, type, tapX, tapY)
-        }
-
+        val inf = runYoloInferenceRaw(source)
+        val lb = inf.box
+        val detections = inf.detections
         val chosen = when (type) {
             DetectedObjectType.PERSON -> detections.filter { it.classId == 0 }
             DetectedObjectType.MOTORCYCLE -> detections.filter { it.classId == 3 || it.classId == 1 }
-            DetectedObjectType.FULL_SUBJECT, DetectedObjectType.BACKGROUND -> {
-                detections.filter { it.classId in FOREGROUND_CLASSES }.ifEmpty { detections }
-            }
+            DetectedObjectType.FULL_SUBJECT, DetectedObjectType.BACKGROUND -> mainSubject(detections, lb)
             DetectedObjectType.TAP_SELECT -> {
-                val tx = tapX * INPUT_SIZE
-                val ty = tapY * INPUT_SIZE
-                val hitting = detections.filter { tx in it.x1..it.x2 && ty in it.y1..it.y2 }
-                    .minByOrNull { (it.x2 - it.x1) * (it.y2 - it.y1) }
-                if (hitting != null) listOf(hitting)
-                else {
-                    val closest = detections.minByOrNull { d ->
-                        val cx = (d.x1 + d.x2) * 0.5f
-                        val cy = (d.y1 + d.y2) * 0.5f
-                        hypot(cx - tx, cy - ty)
-                    }
-                    if (closest != null) {
-                        val dist = hypot(((closest.x1 + closest.x2) * 0.5f - tx) / INPUT_SIZE, ((closest.y1 + closest.y2) * 0.5f - ty) / INPUT_SIZE)
-                        if (dist < 0.22f) listOf(closest) else emptyList()
-                    } else emptyList()
-                }
+                val tx = tapX * lb.newW + lb.padX
+                val ty = tapY * lb.newH + lb.padY
+                listOfNotNull(
+                    detections.filter { tx in it.x1..it.x2 && ty in it.y1..it.y2 }
+                        .minByOrNull { (it.x2 - it.x1) * (it.y2 - it.y1) }
+                )
             }
             DetectedObjectType.SKY -> emptyList()
         }
 
         if (chosen.isEmpty()) {
-            return generateFallbackMask(source, type, tapX, tapY)
+            // Benda di luar 80 kelas COCO: ketukan tetap memakai seleksi berdasarkan kemiripan warna
+            if (type == DetectedObjectType.TAP_SELECT) {
+                activeBackend = "Seleksi Warna Offline"
+                return generateFloodMask(source, tapX, tapY)
+            }
+            fail("Objek '${type.label}' tidak terdeteksi")
+            return emptyMask(source)
         }
+        return decodeMask(source, inf, chosen, invert = (type == DetectedObjectType.BACKGROUND))
+    }
 
-        val mask160 = decodeMergedMask160(chosen, protos, invert = (type == DetectedObjectType.BACKGROUND))
-        val finalMask = Bitmap.createScaledBitmap(mask160, source.width, source.height, true)
-        mask160.recycle()
-        return finalMask
+    /** Subjek utama (besar dan dekat tengah) beserta orang/kendaraan yang menempel padanya. */
+    private fun mainSubject(detections: List<Detection>, lb: Letterbox): List<Detection> {
+        val candidates = detections.filter { it.classId in FOREGROUND_CLASSES }.ifEmpty { detections }
+        val main = candidates.maxByOrNull { d ->
+            val cx = ((d.x1 + d.x2) * 0.5f - lb.padX) / lb.newW - 0.5f
+            val cy = ((d.y1 + d.y2) * 0.5f - lb.padY) / lb.newH - 0.5f
+            (d.x2 - d.x1) * (d.y2 - d.y1) * d.conf * (1f - hypot(cx, cy).coerceAtMost(0.8f))
+        } ?: return emptyList()
+        return candidates.filter { d ->
+            val inter = max(0f, min(main.x2, d.x2) - max(main.x1, d.x1)) *
+                max(0f, min(main.y2, d.y2) - max(main.y1, d.y1))
+            val smaller = min((main.x2 - main.x1) * (main.y2 - main.y1), (d.x2 - d.x1) * (d.y2 - d.y1))
+            d === main || inter / smaller.coerceAtLeast(1f) > 0.2f
+        }
     }
 
     private fun detectYoloDistractions(source: Bitmap): Bitmap? {
-        val (detections, protos) = runYoloInferenceRaw(source)
-        if (detections.isEmpty() || protos.isEmpty()) return null
-
-        // Subjek terbesar dekat tengah dipertahankan; objek lain di luar/kecil dianggap pengganggu
-        val mainSubject = detections.maxByOrNull { (it.x2 - it.x1) * (it.y2 - it.y1) }
-        val distractions = detections.filter { d ->
-            if (d === mainSubject) return@filter false
-            val areaNorm = ((d.x2 - d.x1) * (d.y2 - d.y1)) / (INPUT_SIZE * INPUT_SIZE)
-            areaNorm < 0.22f
+        val inf = runYoloInferenceRaw(source)
+        val subject = mainSubject(inf.detections, inf.box)
+        val areaLimit = 0.22f * inf.box.newW * inf.box.newH
+        val others = inf.detections.filter { d ->
+            subject.none { it === d } && (d.x2 - d.x1) * (d.y2 - d.y1) < areaLimit
         }
-        if (distractions.isEmpty()) return null
-
-        val mask160 = decodeMergedMask160(distractions, protos, invert = false)
-        val finalMask = Bitmap.createScaledBitmap(mask160, source.width, source.height, true)
-        mask160.recycle()
-        return finalMask
+        if (others.isEmpty()) return null
+        return decodeMask(source, inf, others, invert = false)
     }
 
-    private fun decodeMergedMask160(
-        detections: List<Detection>,
-        protos: Array<Array<FloatArray>>,
+    /**
+     * Peta probabilitas disampel bilinear langsung ke koordinat foto asli (padding letterbox
+     * otomatis terbuang), lalu dipetakan dari 0.42..0.85 menjadi alpha 0..255, lalu tepinya disesuaikan dengan foto.
+     */
+    private fun decodeMask(
+        source: Bitmap,
+        inf: Inference,
+        chosen: List<Detection>,
         invert: Boolean
     ): Bitmap {
+        val protos = inf.protos
         val pCount = protos.size.coerceAtMost(32)
-        val ph = protos[0].size.coerceAtMost(PROTO_SIZE)
-        val pw = protos[0][0].size.coerceAtMost(PROTO_SIZE)
-        val scale = pw.toFloat() / INPUT_SIZE
-
-        val maxProb = FloatArray(pw * ph)
-        for (d in detections) {
-            val bx1 = (d.x1 * scale).toInt().coerceIn(0, pw - 1)
-            val by1 = (d.y1 * scale).toInt().coerceIn(0, ph - 1)
-            val bx2 = (d.x2 * scale).toInt().coerceIn(0, pw - 1)
-            val by2 = (d.y2 * scale).toInt().coerceIn(0, ph - 1)
-            for (y in by1..by2) {
-                for (x in bx1..bx2) {
+        val ph = protos[0].size
+        val pw = protos[0][0].size
+        val toProto = pw.toFloat() / INPUT_SIZE
+        val prob = FloatArray(pw * ph)
+        for (d in chosen) {
+            // Margin 2 piksel proto agar tepi objek tidak terpotong lurus oleh kotak deteksi
+            val x1 = ((d.x1 * toProto).toInt() - 2).coerceIn(0, pw - 1)
+            val y1 = ((d.y1 * toProto).toInt() - 2).coerceIn(0, ph - 1)
+            val x2 = ((d.x2 * toProto).toInt() + 2).coerceIn(0, pw - 1)
+            val y2 = ((d.y2 * toProto).toInt() + 2).coerceIn(0, ph - 1)
+            for (y in y1..y2) {
+                for (x in x1..x2) {
                     var sum = 0f
-                    for (k in 0 until pCount) {
-                        sum += d.coeffs[k] * protos[k][y][x]
-                    }
-                    val prob = 1f / (1f + exp(-sum))
-                    val idx = y * pw + x
-                    if (prob > maxProb[idx]) maxProb[idx] = prob
+                    for (k in 0 until pCount) sum += d.coeffs[k] * protos[k][y][x]
+                    val p = 1f / (1f + exp(-sum))
+                    if (p > prob[y * pw + x]) prob[y * pw + x] = p
                 }
             }
         }
 
-        val outPixels = IntArray(pw * ph)
-        for (i in outPixels.indices) {
-            val p = maxProb[i]
-            val soft = ((p - 0.38f) / 0.24f).coerceIn(0f, 1f)
-            val alpha = ((if (invert) 1f - soft else soft) * 255f).toInt().coerceIn(0, 255)
-            outPixels[i] = Color.argb(alpha, 255, 255, 255)
+        // Bekerja pada sisi terpanjang maks. 1024 px agar hemat RAM
+        val workScale = min(1f, 1024f / max(source.width, source.height))
+        val w = (source.width * workScale).roundToInt().coerceAtLeast(1)
+        val h = (source.height * workScale).roundToInt().coerceAtLeast(1)
+        val lb = inf.box
+        val coarse = FloatArray(w * h)
+        for (y in 0 until h) {
+            val py = ((lb.padY + (y + 0.5f) * lb.newH / h) * toProto - 0.5f).coerceIn(0f, ph - 1f)
+            val y0 = py.toInt()
+            val y1 = min(y0 + 1, ph - 1)
+            val fy = py - y0
+            for (x in 0 until w) {
+                val px = ((lb.padX + (x + 0.5f) * lb.newW / w) * toProto - 0.5f).coerceIn(0f, pw - 1f)
+                val x0 = px.toInt()
+                val x1 = min(x0 + 1, pw - 1)
+                val fx = px - x0
+                val top = prob[y0 * pw + x0] * (1f - fx) + prob[y0 * pw + x1] * fx
+                val bottom = prob[y1 * pw + x0] * (1f - fx) + prob[y1 * pw + x1] * fx
+                val value = top * (1f - fy) + bottom * fy
+                coarse[y * w + x] = ((value - 0.42f) / 0.43f).coerceIn(0f, 1f)
+            }
         }
-        return Bitmap.createBitmap(outPixels, pw, ph, Bitmap.Config.ARGB_8888)
+
+        val refined = refineEdges(source, coarse, w, h)
+        val alpha = IntArray(w * h) { (refined[it] * 255f).roundToInt().coerceIn(0, 255) }
+        val tmp = IntArray(w * h)
+        boxBlur(alpha, tmp, lineCount = h, len = w, lineStride = w, step = 1, r = 1)
+        boxBlur(tmp, alpha, lineCount = w, len = h, lineStride = 1, step = w, r = 1)
+
+        for (i in alpha.indices) {
+            val a = if (invert) 255 - alpha[i] else alpha[i]
+            alpha[i] = Color.argb(a, 255, 255, 255)
+        }
+        val small = Bitmap.createBitmap(alpha, w, h, Bitmap.Config.ARGB_8888)
+        if (w == source.width && h == source.height) return small
+        val full = Bitmap.createScaledBitmap(small, source.width, source.height, true)
+        small.recycle()
+        return full
+    }
+
+    /**
+     * Guided filter: tepi masker ditarik mengikuti garis tepi foto. Panduannya gabungan
+     * luminans dan saturasi, supaya motor berwarna tetap terpisah dari aspal abu-abu.
+     * Hanya area transisi yang diubah; bagian dalam dan latar tetap seperti semula.
+     */
+    private fun refineEdges(source: Bitmap, mask: FloatArray, w: Int, h: Int): FloatArray {
+        val scaled = Bitmap.createScaledBitmap(source, w, h, true)
+        val px = IntArray(w * h)
+        scaled.getPixels(px, 0, w, 0, 0, w, h)
+        if (scaled !== source) scaled.recycle()
+        val guide = FloatArray(w * h) { i ->
+            val c = px[i]
+            val r = Color.red(c)
+            val g = Color.green(c)
+            val b = Color.blue(c)
+            (0.5f * luma(c) + 0.5f * (maxOf(r, g, b) - minOf(r, g, b))) / 255f
+        }
+
+        val radius = (max(w, h) / 128).coerceAtLeast(2)
+        val meanI = boxMean(guide, w, h, radius)
+        val meanP = boxMean(mask, w, h, radius)
+        val corrIp = boxMean(FloatArray(w * h) { guide[it] * mask[it] }, w, h, radius)
+        val corrIi = boxMean(FloatArray(w * h) { guide[it] * guide[it] }, w, h, radius)
+        val a = FloatArray(w * h) { i ->
+            (corrIp[i] - meanI[i] * meanP[i]) / (corrIi[i] - meanI[i] * meanI[i] + 0.0016f)
+        }
+        val b = FloatArray(w * h) { meanP[it] - a[it] * meanI[it] }
+        val meanA = boxMean(a, w, h, radius)
+        val meanB = boxMean(b, w, h, radius)
+
+        return FloatArray(w * h) { i ->
+            if (meanP[i] <= 0.02f || meanP[i] >= 0.98f) mask[i]
+            else {
+                val q = (meanA[i] * guide[i] + meanB[i]).coerceIn(0f, 1f)
+                // Pertegas hasil agar bayangan tipis tidak tersisa sebagai kabut
+                ((q - 0.15f) / 0.7f).coerceIn(0f, 1f)
+            }
+        }
+    }
+
+    /** Rata-rata jendela (2r+1)x(2r+1) dengan running sum, horizontal lalu vertikal. */
+    private fun boxMean(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
+        val size = 2 * r + 1
+        val tmp = FloatArray(w * h)
+        val out = FloatArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            var sum = 0f
+            for (i in -r..r) sum += src[row + i.coerceIn(0, w - 1)]
+            for (x in 0 until w) {
+                tmp[row + x] = sum / size
+                sum += src[row + min(x + r + 1, w - 1)] - src[row + max(x - r, 0)]
+            }
+        }
+        for (x in 0 until w) {
+            var sum = 0f
+            for (i in -r..r) sum += tmp[i.coerceIn(0, h - 1) * w + x]
+            for (y in 0 until h) {
+                out[y * w + x] = sum / size
+                sum += tmp[min(y + r + 1, h - 1) * w + x] - tmp[max(y - r, 0) * w + x]
+            }
+        }
+        return out
+    }
+
+    /** Blur satu arah (dipakai dua kali: horizontal lalu vertikal). */
+    private fun boxBlur(
+        src: IntArray, dst: IntArray, lineCount: Int, len: Int, lineStride: Int, step: Int, r: Int
+    ) {
+        for (line in 0 until lineCount) {
+            val start = line * lineStride
+            var sum = 0
+            for (i in -r..r) sum += src[start + i.coerceIn(0, len - 1) * step]
+            for (i in 0 until len) {
+                dst[start + i * step] = sum / (2 * r + 1)
+                sum += src[start + (i + r + 1).coerceAtMost(len - 1) * step] -
+                    src[start + (i - r).coerceAtLeast(0) * step]
+            }
+        }
     }
 
     private fun generateSkyMask(source: Bitmap): Bitmap {
@@ -614,76 +616,49 @@ class ObjectSegmenter(private val context: Context) {
         return mask
     }
 
-    private fun generateFallbackMask(
-        source: Bitmap,
-        type: DetectedObjectType,
-        tapX: Float,
-        tapY: Float
-    ): Bitmap {
+    private fun generateFloodMask(source: Bitmap, tapX: Float, tapY: Float): Bitmap {
         val w = source.width
         val h = source.height
         val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(mask)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-
-        when (type) {
-            DetectedObjectType.SKY -> return generateSkyMask(source)
-            DetectedObjectType.FULL_SUBJECT -> canvas.drawOval(RectF(w * 0.24f, h * 0.16f, w * 0.76f, h * 0.88f), paint)
-            DetectedObjectType.MOTORCYCLE -> canvas.drawOval(RectF(w * 0.22f, h * 0.44f, w * 0.78f, h * 0.88f), paint)
-            DetectedObjectType.PERSON -> canvas.drawOval(RectF(w * 0.34f, h * 0.12f, w * 0.66f, h * 0.56f), paint)
-            DetectedObjectType.BACKGROUND -> {
-                val subject = generateFallbackMask(source, DetectedObjectType.FULL_SUBJECT, tapX, tapY)
-                val sPx = IntArray(w * h)
-                subject.getPixels(sPx, 0, w, 0, 0, w, h)
-                for (i in sPx.indices) {
-                    val a = 255 - Color.alpha(sPx[i])
-                    sPx[i] = Color.argb(a, 255, 255, 255)
-                }
-                mask.setPixels(sPx, 0, w, 0, 0, w, h)
-                subject.recycle()
-            }
-            DetectedObjectType.TAP_SELECT -> {
-                // Edge-aware flood-fill region growing dari titik ketukan
-                val px = IntArray(w * h)
-                source.getPixels(px, 0, w, 0, 0, w, h)
-                val tx = (tapX * w).toInt().coerceIn(0, w - 1)
-                val ty = (tapY * h).toInt().coerceIn(0, h - 1)
-                val seed = px[ty * w + tx]
-                val sr = Color.red(seed).toFloat()
-                val sg = Color.green(seed).toFloat()
-                val sb = Color.blue(seed).toFloat()
-                val visited = BooleanArray(w * h)
-                val out = IntArray(w * h)
-                val queue = ArrayDeque<Int>(4096)
-                val startIdx = ty * w + tx
-                queue.addLast(startIdx)
-                visited[startIdx] = true
-                var count = 0
-                val maxPixels = (w * h * 0.35f).toInt()
-                val dirs = intArrayOf(-1, 1, -w, w)
-                while (queue.isNotEmpty() && count < maxPixels) {
-                    val idx = queue.removeFirst()
-                    val x = idx % w
-                    val y = idx / w
-                    val dist = hypot((x - tx).toFloat() / w, (y - ty).toFloat() / h)
-                    if (dist > 0.36f) continue
-                    val c = px[idx]
-                    val cd = hypot(Color.red(c) - sr, hypot(Color.green(c) - sg, Color.blue(c) - sb))
-                    if (cd > 68f) continue
-                    out[idx] = Color.argb(255, 255, 255, 255)
-                    count++
-                    for (d in dirs) {
-                        val nIdx = idx + d
-                        if (nIdx < 0 || nIdx >= w * h || visited[nIdx]) continue
-                        val nx = nIdx % w
-                        if (abs(nx - x) > 1) continue
-                        visited[nIdx] = true
-                        queue.addLast(nIdx)
-                    }
-                }
-                mask.setPixels(out, 0, w, 0, 0, w, h)
+        // Edge-aware flood-fill region growing dari titik ketukan
+        val px = IntArray(w * h)
+        source.getPixels(px, 0, w, 0, 0, w, h)
+        val tx = (tapX * w).toInt().coerceIn(0, w - 1)
+        val ty = (tapY * h).toInt().coerceIn(0, h - 1)
+        val seed = px[ty * w + tx]
+        val sr = Color.red(seed).toFloat()
+        val sg = Color.green(seed).toFloat()
+        val sb = Color.blue(seed).toFloat()
+        val visited = BooleanArray(w * h)
+        val out = IntArray(w * h)
+        val queue = ArrayDeque<Int>(4096)
+        val startIdx = ty * w + tx
+        queue.addLast(startIdx)
+        visited[startIdx] = true
+        var count = 0
+        val maxPixels = (w * h * 0.35f).toInt()
+        val dirs = intArrayOf(-1, 1, -w, w)
+        while (queue.isNotEmpty() && count < maxPixels) {
+            val idx = queue.removeFirst()
+            val x = idx % w
+            val y = idx / w
+            val dist = hypot((x - tx).toFloat() / w, (y - ty).toFloat() / h)
+            if (dist > 0.36f) continue
+            val c = px[idx]
+            val cd = hypot(Color.red(c) - sr, hypot(Color.green(c) - sg, Color.blue(c) - sb))
+            if (cd > 68f) continue
+            out[idx] = Color.argb(255, 255, 255, 255)
+            count++
+            for (d in dirs) {
+                val nIdx = idx + d
+                if (nIdx < 0 || nIdx >= w * h || visited[nIdx]) continue
+                val nx = nIdx % w
+                if (abs(nx - x) > 1) continue
+                visited[nIdx] = true
+                queue.addLast(nIdx)
             }
         }
+        mask.setPixels(out, 0, w, 0, 0, w, h)
         return mask
     }
 
