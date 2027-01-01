@@ -623,7 +623,7 @@ fun EditorScreen(
                                     change.consume()
                                     if (curvePickLuma >= 0f) {
                                         val deltaY = (curvePickStartY - change.position.y) / size.height.coerceAtLeast(1).toFloat() * 0.9f
-                                        viewModel.adjustToneCurveAtLuma(curvePickLuma, (curvePickBaseOut + deltaY).coerceIn(0f, 1f))
+                                        viewModel.adjustToneCurveAtLuma(curvePickLuma, curvePickBaseOut, deltaY)
                                     }
                                 },
                                 onDragEnd = {
@@ -2760,7 +2760,7 @@ fun EditorScreen(
                                     val src = state.presetThumbSource
                                     value = if (src != null && !src.isRecycled) {
                                         withContext(Dispatchers.Default) {
-                                            ToneCurveMath.renderPresetThumbnail(src, preset.edit)
+                                            ToneCurveMath.renderPresetThumbnail(src, preset.state)
                                         }
                                     } else null
                                 }
