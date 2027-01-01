@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.ColorSpace
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -14,6 +15,7 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.opengl.GLES30
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
@@ -58,13 +60,13 @@ data class ExportBatchSummary(
 
 /**
  * Sequential Tiled Offscreen EGL Exporter.
- * Renders 2048x2048 px tiles with 32px overlap margin so 24MP (6000x4000px) master photos
+ * Uploads the full photo once, renders 2048x2048 px output tiles with 48px overlap margin so 24MP (6000x4000px) master photos
  * export at razor-sharp 100% quality with ZERO OutOfMemory and ZERO GPU max texture overflow.
  */
 object BatchExportManager {
 
     private const val TILE_SIZE = 2048
-    private const val OVERLAP_PX = 32
+    private const val OVERLAP_PX = 48 // lens blur menjangkau 34 px
 
     suspend fun exportSequential(
         context: Context,
@@ -231,7 +233,7 @@ object BatchExportManager {
             applyQuarterTurnsAndFlip(it, job.editState.crop.quarterTurns, job.editState.crop.flipHorizontal, job.editState.crop.flipVertical)
         }
 
-        // Render via headless EGL Pbuffer tiled pipeline (2048x2048 + 32px overlap)
+        // Render via headless EGL Pbuffer tiled pipeline (2048x2048 + 48px overlap)
         val renderedRaw = renderTiledOffscreen(workingSource, tileState, cubeLut, lutStrength, maskAtlas, subjectMask)
         workingSource.recycle()
         maskAtlas?.recycle()
@@ -331,12 +333,22 @@ object BatchExportManager {
         maskAtlas: Bitmap? = null,
         subjectMask: Bitmap? = null
     ): Bitmap {
-        val w = source.width
-        val h = source.height
+        val egl = initHeadlessEgl(TILE_SIZE, TILE_SIZE)
+        try {
+        val maxTex = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTex, 0)
+        val limit = maxTex[0].coerceAtLeast(2048)
+        val longSide = maxOf(source.width, source.height)
+        // Foto yang melebihi batas tekstur GPU diperkecil sampai batas tersebut
+        val input = if (longSide > limit) {
+            val scale = limit.toFloat() / longSide
+            Bitmap.createScaledBitmap(source, (source.width * scale).toInt(), (source.height * scale).toInt(), true)
+        } else source
+        val w = input.width
+        val h = input.height
         val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val outCanvas = Canvas(output)
 
-        val egl = initHeadlessEgl(TILE_SIZE, TILE_SIZE)
         val renderer = GlPhotoRenderer()
         renderer.onSurfaceCreated(null, null)
         renderer.onSurfaceChanged(null, TILE_SIZE, TILE_SIZE)
@@ -344,6 +356,9 @@ object BatchExportManager {
         renderer.lutStrength = (lutStrength / 100f).coerceIn(0f, 1f)
         renderer.setMaskAtlasBitmap(maskAtlas)
         renderer.setSubjectMaskBitmap(subjectMask)
+        renderer.setBitmap(input, maxSide = 0)
+        renderer.flushUploads()
+        if (input !== source) input.recycle()
 
         val cols = ceil(w.toFloat() / TILE_SIZE).toInt()
         val rows = ceil(h.toFloat() / TILE_SIZE).toInt()
@@ -354,7 +369,6 @@ object BatchExportManager {
         val ct = if (hasCrop) cCrop.top.coerceIn(0f, 0.95f) else 0f
         val cw = if (hasCrop) (cCrop.right.coerceIn(cl + 0.05f, 1f) - cl) else 1f
         val ch = if (hasCrop) (cCrop.bottom.coerceIn(ct + 0.05f, 1f) - ct) else 1f
-        val multiTile = cols > 1 || rows > 1
 
         for (r in 0 until rows) {
             for (c in 0 until cols) {
@@ -370,46 +384,14 @@ object BatchExportManager {
                 val padW = padX1 - padX0
                 val padH = padY1 - padY0
 
-                val tileU = padX0.toFloat() / w.coerceAtLeast(1)
-                val tileV = padY0.toFloat() / h.coerceAtLeast(1)
-                val tileWFrac = (padW.toFloat() / w.coerceAtLeast(1)).coerceAtLeast(0.001f)
-                val tileHFrac = (padH.toFloat() / h.coerceAtLeast(1)).coerceAtLeast(0.001f)
-                val tileCropBounds = floatArrayOf(
-                    (cl - tileU) / tileWFrac,
-                    (ct - tileV) / tileHFrac,
-                    cw / tileWFrac,
-                    ch / tileHFrac
-                )
-
-                var subMaskAtlas: Bitmap? = null
-                var subSubjectMask: Bitmap? = null
-                if (multiTile) {
-                    maskAtlas?.let { ma ->
-                        val mx = (tileU * ma.width).toInt().coerceIn(0, ma.width - 1)
-                        val my = (tileV * ma.height).toInt().coerceIn(0, ma.height - 1)
-                        val mw = (tileWFrac * ma.width).toInt().coerceIn(1, ma.width - mx)
-                        val mh = (tileHFrac * ma.height).toInt().coerceIn(1, ma.height - my)
-                        subMaskAtlas = Bitmap.createBitmap(ma, mx, my, mw, mh)
-                        renderer.setMaskAtlasBitmap(subMaskAtlas)
-                    }
-                    subjectMask?.let { sm ->
-                        val sx = (tileU * sm.width).toInt().coerceIn(0, sm.width - 1)
-                        val sy = (tileV * sm.height).toInt().coerceIn(0, sm.height - 1)
-                        val sw = (tileWFrac * sm.width).toInt().coerceIn(1, sm.width - sx)
-                        val sh = (tileHFrac * sm.height).toInt().coerceIn(1, sm.height - sy)
-                        subSubjectMask = Bitmap.createBitmap(sm, sx, sy, sw, sh)
-                        renderer.setSubjectMaskBitmap(subSubjectMask)
-                    }
-                }
-
-                val sub = Bitmap.createBitmap(source, padX0, padY0, padW, padH)
-                renderer.setBitmap(sub, maxSide = 0)
-                renderer.onDrawFrame(null)
-                val pixels = renderer.renderTileToPixels(state, 0f, 0f, 1f, 1f, padW, padH, tileCropBounds)
+                val u0 = padX0.toFloat() / w
+                val v0 = padY0.toFloat() / h
+                val u1 = padX1.toFloat() / w
+                val v1 = padY1.toFloat() / h
+                // Posisi area potong dalam koordinat foto penuh, sama untuk semua potongan
+                val cropBounds = floatArrayOf(cl, ct, cw, ch)
+                val pixels = renderer.renderTileToPixels(state, u0, v0, u1, v1, padW, padH, cropBounds)
                 val tileBmp = Bitmap.createBitmap(pixels, padW, padH, Bitmap.Config.ARGB_8888)
-                sub.recycle()
-                subMaskAtlas?.recycle()
-                subSubjectMask?.recycle()
 
                 val srcLeft = coreX0 - padX0
                 val srcTop = coreY0 - padY0
@@ -423,8 +405,10 @@ object BatchExportManager {
             }
         }
 
-        destroyHeadlessEgl(egl)
         return output
+        } finally {
+            destroyHeadlessEgl(egl)
+        }
     }
 
     private fun applyTextLayers(target: Bitmap, layers: List<TextLayer>) {
@@ -472,6 +456,7 @@ object BatchExportManager {
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inMutable = false
+                inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
             }
             BitmapFactory.decodeStream(stream, null, opts)
         } ?: return null

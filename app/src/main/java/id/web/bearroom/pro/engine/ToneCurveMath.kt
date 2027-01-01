@@ -5,6 +5,11 @@ import android.graphics.Color
 import id.web.bearroom.pro.data.CurvePoint
 import id.web.bearroom.pro.data.ParametricCurveState
 import kotlin.math.exp
+import kotlin.math.log2
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Helper interpolasi Natural Cubic Spline untuk Kurva Nada (hingga 16 titik)
@@ -146,8 +151,8 @@ object ToneCurveMath {
         val wbG = 1f + tint * 0.16f
         val wbB = 1f - temp * 0.26f - tint * 0.05f
 
-        val expGain = Math.pow(2.0, edit.exposure.toDouble()).toFloat()
-        val conGain = 1f + (edit.contrast / 100f) * 0.68f
+        val wbPeak = maxOf(1f, wbR, wbG, wbB)
+        val conAmt = edit.contrast / 100f
         val shAmt = edit.shadows / 100f
         val hiAmt = edit.highlights / 100f
         val blAmt = edit.blacks / 100f
@@ -162,30 +167,16 @@ object ToneCurveMath {
         val gLut = if (hasCurve) sampleChannelLut(edit.toneCurve.green) else null
         val bLut = if (hasCurve) sampleChannelLut(edit.toneCurve.blue) else null
 
-        fun smoothstep(e0: Float, e1: Float, x: Float): Float {
-            val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
-            return t * t * (3f - 2f * t)
-        }
+        val rgb = FloatArray(3)
 
         for (c in samples) {
             var r = ((c ushr 16) and 0xFF) / 255f
             var g = ((c ushr 8) and 0xFF) / 255f
             var b = (c and 0xFF) / 255f
 
-            r = (r * wbR * expGain).coerceAtLeast(0f)
-            g = (g * wbG * expGain).coerceAtLeast(0f)
-            b = (b * wbB * expGain).coerceAtLeast(0f)
-
-            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            val shW = smoothstep(0.55f, 0f, lum) * 0.42f * (0.2f + lum)
-            val hiW = smoothstep(0.45f, 1f, lum) * 0.42f
-            val blW = smoothstep(0.24f, 0f, lum) * 0.22f
-            val whW = smoothstep(0.76f, 1f, lum) * 0.25f
-            val toneDelta = shAmt * shW + hiAmt * hiW + blAmt * blW + whAmt * whW
-
-            r = ((r + toneDelta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
-            g = ((g + toneDelta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
-            b = ((b + toneDelta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+            rgb[0] = r * wbR; rgb[1] = g * wbG; rgb[2] = b * wbB
+            applyTone(rgb, edit.exposure, wbPeak, shAmt, hiAmt, blAmt, whAmt, conAmt)
+            r = rgb[0]; g = rgb[1]; b = rgb[2]
 
             if (mLut != null && rLut != null && gLut != null && bLut != null) {
                 val mr = mLut[(r * 255f).toInt().coerceIn(0, 255)]
@@ -197,14 +188,9 @@ object ToneCurveMath {
             }
 
             if (satAmt != 0f || vibAmt != 0f) {
-                val l2 = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                val mx = maxOf(r, g, b)
-                val mn = minOf(r, g, b)
-                val s = (mx - mn) / (mx + 1e-4f)
-                val factor = (1f + satAmt + vibAmt * (1f - s * 0.72f) * 0.65f).coerceAtLeast(0f)
-                r = (l2 + (r - l2) * factor).coerceIn(0f, 1f)
-                g = (l2 + (g - l2) * factor).coerceIn(0f, 1f)
-                b = (l2 + (b - l2) * factor).coerceIn(0f, 1f)
+                rgb[0] = r; rgb[1] = g; rgb[2] = b
+                applySaturation(rgb, satAmt, vibAmt)
+                r = rgb[0]; g = rgb[1]; b = rgb[2]
             }
 
             rBins[(r * 63f).toInt().coerceIn(0, 63)]++
@@ -219,6 +205,70 @@ object ToneCurveMath {
             bBins[i] /= maxVal
         }
         return Triple(rBins, gBins, bBins)
+    }
+
+    private fun toLinear(c: Float): Float =
+        if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
+
+    private fun toSrgb(c: Float): Float =
+        if (c <= 0.0031308f) c * 12.92f else 1.055f * c.pow(1f / 2.4f) - 0.055f
+
+    private fun smooth(e0: Float, e1: Float, x: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /** Harus sama dengan applyTone() di shader. [rgb] diubah langsung. */
+    private fun applyTone(
+        rgb: FloatArray, ev: Float, peak: Float,
+        sh: Float, hi: Float, bl: Float, wh: Float, con: Float
+    ) {
+        val gain = 2f.pow(ev)
+        for (i in 0..2) rgb[i] = toLinear(rgb[i].coerceAtLeast(0f)) * gain
+        val white = max(1f, toLinear(peak) * gain)
+        val m = maxOf(rgb[0], rgb[1], rgb[2])
+        val knee = 0.6f
+        if (white > 1.0001f && m > knee) {
+            val x = (m - knee) / (1f - knee)
+            val xMax = (white - knee) / (1f - knee)
+            val f = x * (1f + x / (xMax * xMax)) / (1f + x)
+            val scale = (knee + (1f - knee) * min(f, 1f)) / m
+            for (i in 0..2) rgb[i] *= scale
+        }
+        for (i in 0..2) rgb[i] = toSrgb(rgb[i].coerceIn(0f, 1f))
+
+        val lum = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]
+        val d = sh * smooth(0.55f, 0f, lum) * 0.42f * (0.2f + lum) +
+            hi * smooth(0.45f, 1f, lum) * 0.30f +
+            bl * smooth(0.24f, 0f, lum) * 0.22f +
+            wh * smooth(0.76f, 1f, lum) * 0.22f
+        for (i in 0..2) {
+            var c = rgb[i]
+            c = (if (d >= 0f) c + d * 1.4f * (1f - c) * sqrt(c + 0.04f) else c * (1f + d)).coerceIn(0f, 1f)
+            c = if (con >= 0f) c + (c * c * (3f - 2f * c) - c) * con * 0.8f else (c - 0.5f) * (1f + con * 0.5f) + 0.5f
+            rgb[i] = c.coerceIn(0f, 1f)
+        }
+    }
+
+    /** Harus sama dengan blok Vibrance + safeSaturate() di shader. */
+    private fun applySaturation(rgb: FloatArray, sat: Float, vib: Float) {
+        val mx = maxOf(rgb[0], rgb[1], rgb[2])
+        val mn = minOf(rgb[0], rgb[1], rgb[2])
+        val s = (mx - mn) / (mx + 1e-4f)
+        val skin = if (rgb[0] > rgb[1] && rgb[1] > rgb[2]) 0.75f else 1f
+        var f = (1f + sat + vib * (1f - s * 0.85f) * skin * 0.65f).coerceAtLeast(0f)
+        val l = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]
+        if (f > 1f) {
+            var limit = 100f
+            for (i in 0..2) {
+                val d = rgb[i] - l
+                if (d > 1e-4f) limit = min(limit, (1f - l) / d)
+                else if (d < -1e-4f) limit = min(limit, l / -d)
+            }
+            val room = (limit - 1f).coerceAtLeast(1e-4f)
+            f = 1f + room * (1f - exp(-(f - 1f) / room))
+        }
+        for (i in 0..2) rgb[i] = (l + (rgb[i] - l) * f).coerceIn(0f, 1f)
     }
 
     /** Koreksi Otomatis 1-Ketuk berbasis statistik luminans & keseimbangan putih RGB. */
@@ -254,10 +304,14 @@ object ToneCurveMath {
             if (acc >= count * 0.95 && p95 == 255) p95 = i
         }
         val spread = (p95 - p05).toFloat().coerceAtLeast(40f)
-        val exposure = ((0.47f - avgL) * 2.2f).coerceIn(-1.2f, 1.4f)
-        val contrast = ((165f - spread) * 0.25f).coerceIn(-15f, 32f)
-        val highlights = if (p95 > 230) -22f else -10f
-        val shadows = if (p05 < 32) 26f else 12f
+        // Koreksi EV dihitung di ruang linear, hanya separuh jarak agar suasana foto terjaga,
+        // dan dibatasi agar bagian terang (p95) tidak didorong melewati putih.
+        val targetEv = log2(toLinear(0.47f) / toLinear(avgL.coerceAtLeast(0.04f))) * 0.5f
+        val headroom = log2(toLinear(0.97f) / toLinear((p95 / 255f).coerceAtLeast(0.04f))).coerceAtLeast(0f) + 0.3f
+        val exposure = min(targetEv, headroom).coerceIn(-1.2f, 1.2f)
+        val contrast = ((165f - spread) * 0.25f).coerceIn(-15f, 35f)
+        val highlights = (if (p95 > 230) -22f else -10f).coerceIn(-35f, 35f)
+        val shadows = (if (p05 < 32) 22f else 10f).coerceIn(-35f, 35f)
         val temp = ((avgB - avgR) * 0.28f).coerceIn(-22f, 22f)
         val tint = ((avgG - (avgR + avgB) * 0.5f) * -0.22f).coerceIn(-14f, 14f)
 
@@ -331,8 +385,7 @@ object ToneCurveMath {
         val wbR = 1f + temp * 0.24f - tint * 0.05f
         val wbG = 1f + tint * 0.16f
         val wbB = 1f - temp * 0.26f - tint * 0.05f
-        val expGain = Math.pow(2.0, edit.exposure.toDouble()).toFloat()
-        val conGain = 1f + (edit.contrast / 100f) * 0.68f
+        val conAmt = edit.contrast / 100f
         val shAmt = edit.shadows / 100f
         val hiAmt = edit.highlights / 100f
         val blAmt = edit.blacks / 100f
@@ -360,15 +413,15 @@ object ToneCurveMath {
 
         for (i in px.indices) {
             val c = px[i]
-            var r = (((c ushr 16) and 0xFF) / 255f) * wbR * expGain
-            var g = (((c ushr 8) and 0xFF) / 255f) * wbG * expGain
-            var b = ((c and 0xFF) / 255f) * wbB * expGain
-
-            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            val delta = shAmt * (1f - lum) * 0.25f + hiAmt * lum * 0.25f + blAmt * (1f - lum) * 0.14f + whAmt * lum * 0.15f
-            r = ((r + delta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
-            g = ((g + delta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
-            b = ((b + delta - 0.5f) * conGain + 0.5f).coerceIn(0f, 1f)
+            val rgb = floatArrayOf(
+                (((c ushr 16) and 0xFF) / 255f) * wbR,
+                (((c ushr 8) and 0xFF) / 255f) * wbG,
+                ((c and 0xFF) / 255f) * wbB
+            )
+            applyTone(rgb, edit.exposure, maxOf(1f, wbR, wbG, wbB), shAmt, hiAmt, blAmt, whAmt, conAmt)
+            var r = rgb[0]
+            var g = rgb[1]
+            var b = rgb[2]
 
             if (mLut != null) {
                 r = mLut[(r * 255f).toInt().coerceIn(0, 255)]
@@ -385,14 +438,9 @@ object ToneCurveMath {
                 val bw = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
                 r = bw; g = bw; b = bw
             } else if (satAmt != 0f || vibAmt != 0f) {
-                val l3 = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                val mx = maxOf(r, g, b)
-                val mn = minOf(r, g, b)
-                val s = (mx - mn) / (mx + 1e-4f)
-                val f = (1f + satAmt + vibAmt * (1f - s * 0.72f) * 0.65f).coerceAtLeast(0f)
-                r = (l3 + (r - l3) * f).coerceIn(0f, 1f)
-                g = (l3 + (g - l3) * f).coerceIn(0f, 1f)
-                b = (l3 + (b - l3) * f).coerceIn(0f, 1f)
+                rgb[0] = r; rgb[1] = g; rgb[2] = b
+                applySaturation(rgb, satAmt, vibAmt)
+                r = rgb[0]; g = rgb[1]; b = rgb[2]
             }
 
             px[i] = Color.argb(255, (r * 255f).toInt().coerceIn(0, 255), (g * 255f).toInt().coerceIn(0, 255), (b * 255f).toInt().coerceIn(0, 255))

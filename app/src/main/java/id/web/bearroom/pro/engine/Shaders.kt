@@ -53,6 +53,7 @@ void main() {
      */
     const val FRAGMENT_CORE_GRADE = """#version 300 es
 precision highp float;
+precision highp sampler3D;
 
 in vec2 vUv;
 in vec2 vRawUv;
@@ -167,22 +168,69 @@ vec3 applyWhiteBalance(vec3 c, float temp, float tint) {
     return max(c * wb, vec3(0.0));
 }
 
+vec3 srgbToLinear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+// Exposure di ruang linear dengan soft shoulder. Netral saat EV 0; nilai tertinggi mendarat di 1.0.
+vec3 exposeFilmic(vec3 c, float ev, float peak) {
+    float gain = exp2(ev);
+    vec3 lin = srgbToLinear(max(c, vec3(0.0))) * gain;
+    float white = max(1.0, srgbToLinear(vec3(peak)).r * gain);
+    float m = max(lin.r, max(lin.g, lin.b));
+    const float KNEE = 0.6;
+    if (white > 1.0001 && m > KNEE) {
+        float x = (m - KNEE) / (1.0 - KNEE);
+        float xMax = (white - KNEE) / (1.0 - KNEE);
+        float f = x * (1.0 + x / (xMax * xMax)) / (1.0 + x);
+        lin *= (KNEE + (1.0 - KNEE) * min(f, 1.0)) / m; // rasio RGB (rona) tetap
+    }
+    return linearToSrgb(clamp(lin, 0.0, 1.0));
+}
+
+// Positif mengisi sisa ruang ke putih, negatif mengecil proporsional: tidak pernah clipping.
+vec3 softShift(vec3 c, float d) {
+    return d >= 0.0 ? c + d * 1.4 * (1.0 - c) * sqrt(c + 0.04) : c * (1.0 + d);
+}
+
+// S-curve dengan titik hitam & putih terkunci
+vec3 sContrast(vec3 c, float k) {
+    if (k >= 0.0) return mix(c, c * c * (3.0 - 2.0 * c), k * 0.8);
+    return (c - 0.5) * (1.0 + k * 0.5) + 0.5;
+}
+
+// Saturasi mengitari luminans (rona tetap), ditahan lembut sebelum ada kanal yang mentok
+vec3 safeSaturate(vec3 c, float factor) {
+    float l = dot(c, LUMA);
+    vec3 d = c - vec3(l);
+    float f = max(factor, 0.0);
+    if (f > 1.0) {
+        float limit = 100.0;
+        for (int i = 0; i < 3; i++) {
+            if (d[i] > 1e-4) limit = min(limit, (1.0 - l) / d[i]);
+            else if (d[i] < -1e-4) limit = min(limit, l / -d[i]);
+        }
+        float room = max(limit - 1.0, 1e-4);
+        f = 1.0 + room * (1.0 - exp(-(f - 1.0) / room));
+    }
+    return clamp(vec3(l) + d * f, 0.0, 1.0);
+}
+
 vec3 applyTone(vec3 c) {
-    c *= exp2(uExposure);
+    float peak = max(1.0, max(1.0 + uTemp * 0.24 - uTint * 0.05,
+        max(1.0 + uTint * 0.16, 1.0 - uTemp * 0.26 - uTint * 0.05)));
+    c = exposeFilmic(c, uExposure, peak);
     float lum = dot(c, LUMA);
-
-    float shadowW = smoothstep(0.55, 0.0, lum);
-    float highlightW = smoothstep(0.45, 1.0, lum);
-    float blackW = smoothstep(0.24, 0.0, lum);
-    float whiteW = smoothstep(0.76, 1.0, lum);
-
-    c += uShadows * shadowW * 0.42 * (0.2 + lum);
-    c += uHighlights * highlightW * 0.42;
-    c += uBlacks * blackW * 0.22;
-    c += uWhites * whiteW * 0.25;
-
-    c = (c - 0.5) * (1.0 + uContrast * 0.68) + 0.5;
-    return clamp(c, 0.0, 4.0);
+    float delta = uShadows * smoothstep(0.55, 0.0, lum) * 0.42 * (0.2 + lum)
+        + uHighlights * smoothstep(0.45, 1.0, lum) * 0.30
+        + uBlacks * smoothstep(0.24, 0.0, lum) * 0.22
+        + uWhites * smoothstep(0.76, 1.0, lum) * 0.22;
+    c = clamp(softShift(c, delta), 0.0, 1.0);
+    return clamp(sContrast(c, uContrast), 0.0, 1.0);
 }
 
 vec3 applyCurve(vec3 c) {
@@ -287,24 +335,24 @@ float evalMask(vec2 rawUv, vec2 imgUv, vec3 baseColor, int idx) {
             else m = texM.a;
         }
     }
+    if (p.x < 0.5) return 0.0; // layer belum siap: jangan dibalik menjadi seluruh foto
     return p.z > 0.5 ? (1.0 - m) : m;
 }
 
 vec3 applyMaskGrade(vec3 c, vec4 tone1, vec4 tone2) {
-    vec3 mc = c * exp2(tone1.x * 1.5);
+    vec3 mc = exposeFilmic(clamp(c, 0.0, 1.0), tone1.x * 2.0, 1.0); // tone1.x = EV / 2
     float lum = dot(mc, LUMA);
-    mc += tone2.y * smoothstep(0.55, 0.0, lum) * 0.42 * (0.2 + lum);
-    mc += tone2.x * smoothstep(0.45, 1.0, lum) * 0.42;
-    mc = (mc - 0.5) * (1.0 + tone1.y * 0.55) + 0.5;
+    float delta = tone2.y * smoothstep(0.55, 0.0, lum) * 0.42 * (0.2 + lum)
+        + tone2.x * smoothstep(0.45, 1.0, lum) * 0.30;
+    mc = clamp(softShift(mc, delta), 0.0, 1.0);
+    mc = sContrast(mc, tone1.y);
     mc = applyWhiteBalance(mc, tone1.w * 0.65, tone2.z * 0.65);
     if (abs(tone2.w) > 0.002) {
         vec3 hsv = rgbToHsv(clamp(mc, 0.0, 1.0));
         hsv.x = fract(hsv.x + tone2.w * 0.16);
         mc = hsvToRgb(hsv);
     }
-    float ml = dot(mc, LUMA);
-    mc = mix(vec3(ml), mc, max(0.0, 1.0 + tone1.z));
-    return max(mc, vec3(0.0));
+    return safeSaturate(clamp(mc, 0.0, 1.0), 1.0 + tone1.z);
 }
 
 void main() {
@@ -373,8 +421,9 @@ void main() {
     float maxC = max(color.r, max(color.g, color.b));
     float minC = min(color.r, min(color.g, color.b));
     float sat = (maxC - minC) / (maxC + 1e-4);
-    float vibAmt = uVibrance * (1.0 - sat * 0.72);
-    color = mix(vec3(luma), color, max(0.0, 1.0 + uSaturation + vibAmt * 0.65));
+    float skin = (color.r > color.g && color.g > color.b) ? 0.75 : 1.0; // lindungi rona kulit
+    float vibAmt = uVibrance * (1.0 - sat * 0.85) * skin;
+    color = safeSaturate(clamp(color, 0.0, 1.0), 1.0 + uSaturation + vibAmt * 0.65);
 
     // Terapkan hingga 4 layer mask aktif (Tambah +, Kecualikan -, Irisan ∩)
     float overlayAlpha = 0.0;
@@ -439,7 +488,8 @@ out vec4 fragColor;
 uniform sampler2D uTexture;
 uniform sampler2D uSubjectMaskTex;
 uniform int uHasSubjectMask;
-uniform vec2 uTexelSize;
+uniform vec2 uTexelSize;          // 1 texel dalam koordinat foto penuh
+uniform vec4 uFboRect;            // bagian foto yang ada di FBO: xy=awal, zw=ukuran
 uniform int uShowOriginal;
 
 // Effects
@@ -483,6 +533,11 @@ uniform float uSubjStraightenScale;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
+// p = koordinat foto penuh
+vec3 sampleImage(vec2 p) {
+    return texture(uTexture, (p - uFboRect.xy) / uFboRect.zw).rgb;
+}
+
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -525,7 +580,10 @@ float evalBlurFactor(vec2 uv) {
 }
 
 void main() {
-    vec3 center = texture(uTexture, vRawUv).rgb;
+    // Posisi efek dalam foto penuh (bawah ke atas, sama seperti di layar). vRawUv dipakai untuk sampling FBO;
+    // saat ekspor, potongan tersusun terbalik vertikal di dalam FBO sehingga posisinya perlu digeser.
+    vec2 pos = vec2(vRawUv.x, vRawUv.y + 1.0 - 2.0 * uFboRect.y - uFboRect.w);
+    vec3 center = sampleImage(vRawUv);
     if (uShowOriginal == 1) {
         fragColor = vec4(center, 1.0);
         return;
@@ -536,16 +594,16 @@ void main() {
     vec2 t1 = uTexelSize * rad;
     vec2 t2 = uTexelSize * (rad * 3.0);
 
-    vec3 n = texture(uTexture, vRawUv + vec2(0.0, t1.y)).rgb;
-    vec3 s = texture(uTexture, vRawUv - vec2(0.0, t1.y)).rgb;
-    vec3 e = texture(uTexture, vRawUv + vec2(t1.x, 0.0)).rgb;
-    vec3 w = texture(uTexture, vRawUv - vec2(t1.x, 0.0)).rgb;
+    vec3 n = sampleImage(vRawUv + vec2(0.0, t1.y));
+    vec3 s = sampleImage(vRawUv - vec2(0.0, t1.y));
+    vec3 e = sampleImage(vRawUv + vec2(t1.x, 0.0));
+    vec3 w = sampleImage(vRawUv - vec2(t1.x, 0.0));
     vec3 blurFine = (n + s + e + w) * 0.25;
 
-    vec3 nw = texture(uTexture, vRawUv + vec2(-t2.x, t2.y)).rgb;
-    vec3 ne = texture(uTexture, vRawUv + vec2(t2.x, t2.y)).rgb;
-    vec3 sw = texture(uTexture, vRawUv + vec2(-t2.x, -t2.y)).rgb;
-    vec3 se = texture(uTexture, vRawUv + vec2(t2.x, -t2.y)).rgb;
+    vec3 nw = sampleImage(vRawUv + vec2(-t2.x, t2.y));
+    vec3 ne = sampleImage(vRawUv + vec2(t2.x, t2.y));
+    vec3 sw = sampleImage(vRawUv + vec2(-t2.x, -t2.y));
+    vec3 se = sampleImage(vRawUv + vec2(t2.x, -t2.y));
     vec3 blurWide = (nw + ne + sw + se) * 0.25;
 
     vec3 outColor = center;
@@ -585,13 +643,13 @@ void main() {
     }
 
     // 28-Tap Golden-Angle Fibonacci Disc Bokeh Lens Blur
-    float blurF = evalBlurFactor(vRawUv);
+    float blurF = evalBlurFactor(pos);
     if (blurF > 0.01) {
         vec3 acc = vec3(0.0);
         float wSum = 0.0;
         float spread = blurF * 34.0;
-        vec2 edgeDir = normalize(vRawUv - 0.5 + vec2(1e-4));
-        float swirlFactor = length(vRawUv - 0.5) * 1.2;
+        vec2 edgeDir = normalize(pos - 0.5 + vec2(1e-4));
+        float swirlFactor = length(pos - 0.5) * 1.2;
         for (int i = 0; i < 28; i++) {
             float fi = float(i) + 0.5;
             float r = sqrt(fi / 28.0);
@@ -609,7 +667,7 @@ void main() {
                 dir = normalize(dir - edgeDir * comp + tang * (0.15 * swirlFactor));
             }
             vec2 offset = dir * (uTexelSize * spread * r);
-            vec3 tap = texture(uTexture, clamp(vRawUv + offset, 0.0, 1.0)).rgb;
+            vec3 tap = sampleImage(clamp(vRawUv + offset, 0.0, 1.0));
             float tapLuma = dot(tap, LUMA);
             float bokehW = 1.0 + pow(max(tapLuma - 0.52, 0.0), 2.0) * (uBokehBoost * 14.0);
             acc += tap * bokehW;
@@ -627,7 +685,7 @@ void main() {
 
     // Vignette
     if (abs(uVignetteAmount) > 0.001) {
-        vec2 vp = vRawUv - 0.5;
+        vec2 vp = pos - 0.5;
         vp.x *= mix(1.35, 0.85, (uVignetteRound + 1.0) * 0.5);
         float dist = length(vp) * 1.45;
         float feather = max(uVignetteFeather, 0.12) * 0.65;
@@ -639,8 +697,9 @@ void main() {
     // Film Grain
     if (uGrainAmount > 0.001) {
         float scale = mix(1.8, 0.55, uGrainSize);
-        float g1 = hash12(floor(gl_FragCoord.xy * scale)) - 0.5;
-        float g2 = hash12(floor(gl_FragCoord.xy * scale * 0.5) + 17.3) - 0.5;
+        vec2 grainPos = gl_FragCoord.xy + uFboRect.xy / uTexelSize; // pola menyambung antar-potongan
+        float g1 = hash12(floor(grainPos * scale)) - 0.5;
+        float g2 = hash12(floor(grainPos * scale * 0.5) + 17.3) - 0.5;
         float grain = mix(g1, (g1 + g2) * 0.7, uGrainRough);
         outColor += vec3(grain * uGrainAmount * 0.14);
     }

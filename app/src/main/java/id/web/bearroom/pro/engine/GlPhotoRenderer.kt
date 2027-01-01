@@ -1,6 +1,8 @@
 package id.web.bearroom.pro.engine
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorSpace
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
@@ -14,6 +16,7 @@ import id.web.bearroom.pro.data.ToneCurveState
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
@@ -41,7 +44,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     @Volatile var panX: Float = 0f
     @Volatile var panY: Float = 0f
 
-    @Volatile private var pendingBitmap: Bitmap? = null
+    private class PendingSource(val bitmap: Bitmap, val owned: Boolean)
+    private val pendingSource = AtomicReference<PendingSource?>(null)
     @Volatile private var pendingCubeLut: CubeLut? = null
     @Volatile private var clearCubeLutPending: Boolean = false
     @Volatile private var pendingMaskAtlas: Bitmap? = null
@@ -72,7 +76,6 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var exportTexId: Int = 0
     private var exportWidth: Int = 0
     private var exportHeight: Int = 0
-    private var ownsPendingBitmap: Boolean = false
 
     private var progGrade: Int = 0
     private var progFinish: Int = 0
@@ -150,6 +153,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var fEffSize = -1
     private var fStraightenScale = -1
     private var fTexelSize = -1
+    private var fFboRect = -1
     private var fShowOriginal = -1
     private var fTexture = -1
     private var fSubjectMaskTex = -1
@@ -211,19 +215,20 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
 
     fun setBitmap(bitmap: Bitmap, maxSide: Int = 1440) {
         val longSide = maxOf(bitmap.width, bitmap.height)
-        if (maxSide > 0 && longSide > maxSide) {
+        val next = if (maxSide > 0 && longSide > maxSide) {
             val scale = maxSide.toFloat() / longSide
-            pendingBitmap = Bitmap.createScaledBitmap(
+            val scaled = Bitmap.createScaledBitmap(
                 bitmap,
                 (bitmap.width * scale).toInt().coerceAtLeast(1),
                 (bitmap.height * scale).toInt().coerceAtLeast(1),
                 true
             )
-            ownsPendingBitmap = true
+            PendingSource(scaled, owned = scaled !== bitmap)
         } else {
-            pendingBitmap = bitmap
-            ownsPendingBitmap = false
+            PendingSource(bitmap, owned = false)
         }
+        // Salinan lama yang belum sempat diunggah langsung dibebaskan
+        pendingSource.getAndSet(next)?.let { if (it.owned) it.bitmap.recycle() }
     }
 
     fun setCubeLut(lut: CubeLut?) {
@@ -256,6 +261,25 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         }
     }
 
+    /** Hapus semua objek GPU. Wajib dipanggil di GL thread selagi context masih aktif. */
+    fun release() {
+        val textures = intArrayOf(
+            sourceTexId, curveLutTexId, cubeLutTexId, maskAtlasTexId, subjectMaskTexId,
+            fboTexId, exportTexId
+        )
+        GLES30.glDeleteTextures(textures.size, textures, 0)
+        GLES30.glDeleteFramebuffers(2, intArrayOf(fboId, exportFboId), 0)
+        GLES30.glDeleteProgram(progGrade)
+        GLES30.glDeleteProgram(progFinish)
+        sourceTexId = 0; curveLutTexId = 0; cubeLutTexId = 0; maskAtlasTexId = 0; subjectMaskTexId = 0
+        fboId = 0; fboTexId = 0; fboWidth = 0; fboHeight = 0
+        exportFboId = 0; exportTexId = 0; exportWidth = 0; exportHeight = 0
+        progGrade = 0; progFinish = 0
+        imageWidth = 1; imageHeight = 1
+        hasMaskAtlas = false; hasSubjectMask = false; hasCubeLut = false
+        pendingSource.getAndSet(null)?.let { if (it.owned) it.bitmap.recycle() }
+    }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES30.glClearColor(0.055f, 0.055f, 0.055f, 1f) // #0E0E0E Neutral Lightroom Charcoal
         progGrade = linkProgram(Shaders.VERTEX_QUAD, Shaders.FRAGMENT_CORE_GRADE)
@@ -276,16 +300,13 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
     }
 
-    override fun onDrawFrame(gl: GL10?) {
-        pendingBitmap?.let { bmp ->
-            if (!bmp.isRecycled) {
-                uploadSourceBitmap(bmp)
-                if (ownsPendingBitmap) {
-                    bmp.recycle()
-                }
+    /** Mengunggah bitmap yang tertunda tanpa menggambar ke layar (dipakai juga saat ekspor). */
+    fun flushUploads() {
+        pendingSource.getAndSet(null)?.let { pending ->
+            if (!pending.bitmap.isRecycled) {
+                uploadSourceBitmap(pending.bitmap)
+                if (pending.owned) pending.bitmap.recycle()
             }
-            pendingBitmap = null
-            ownsPendingBitmap = false
         }
 
         if (clearCubeLutPending) {
@@ -323,6 +344,10 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             }
             pendingSubjectMask = null
         }
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        flushUploads()
 
         if (sourceTexId == 0 || imageWidth <= 1 && imageHeight <= 1) {
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -431,7 +456,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, exportFboId)
         GLES30.glViewport(0, 0, tileWidth, tileHeight)
         GLES30.glUseProgram(progFinish)
-        bindFinishUniforms(state, 1f, 1f, 0f, 0f, cropViewBounds = cropViewBounds)
+        val rect = floatArrayOf(tileU0, tileV0, tileU1, tileV1)
+        bindFinishUniforms(state, 1f, 1f, 0f, 0f, tileRect = rect, cropViewBounds = cropViewBounds, fboRect = rect)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
         GLES30.glUniform1i(fTexture, 0)
@@ -530,6 +556,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         fEffSize = GLES30.glGetUniformLocation(f, "uEffSize")
         fStraightenScale = GLES30.glGetUniformLocation(f, "uStraightenScale")
         fTexelSize = GLES30.glGetUniformLocation(f, "uTexelSize")
+        fFboRect = GLES30.glGetUniformLocation(f, "uFboRect")
         fShowOriginal = GLES30.glGetUniformLocation(f, "uShowOriginal")
         fTexture = GLES30.glGetUniformLocation(f, "uTexture")
         fSubjectMaskTex = GLES30.glGetUniformLocation(f, "uSubjectMaskTex")
@@ -704,7 +731,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
                 MaskType.OBJECT, MaskType.BRUSH -> {
                     GLES30.glUniform4f(gMaskGeom[i], m.centerX, m.centerY, m.radiusX, m.radiusY)
                     val slot = nextTexSlot++
-                    val modeCode = if (hasMaskAtlas && slot < 3) (5f + slot) else if (m.type == MaskType.OBJECT) 2f else 0f
+                    val modeCode = if (hasMaskAtlas && slot < 3) (5f + slot) else 0f // OBJECT/BRUSH hanya dari uMaskAtlas, tanpa bentuk oval
                     GLES30.glUniform4f(gMaskParams[i], modeCode, featherNorm, invFlag, 0f)
                 }
             }
@@ -736,7 +763,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         scaleX: Float, scaleY: Float,
         offX: Float, offY: Float,
         tileRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
-        cropViewBounds: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
+        cropViewBounds: FloatArray = floatArrayOf(0f, 0f, 1f, 1f),
+        fboRect: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ) {
         GLES30.glUniform2f(fZoomPanScale, scaleX, scaleY)
         GLES30.glUniform2f(fPanOffset, offX, offY)
@@ -747,7 +775,10 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1f(fSrcAspect, 1f)
         GLES30.glUniform2f(fEffSize, 1f, 1f)
         GLES30.glUniform1f(fStraightenScale, 1f)
-        GLES30.glUniform2f(fTexelSize, 1f / fboWidth.coerceAtLeast(1), 1f / fboHeight.coerceAtLeast(1))
+        val rectW = fboRect[2] - fboRect[0]
+        val rectH = fboRect[3] - fboRect[1]
+        GLES30.glUniform2f(fTexelSize, rectW / fboWidth.coerceAtLeast(1), rectH / fboHeight.coerceAtLeast(1))
+        GLES30.glUniform4f(fFboRect, fboRect[0], fboRect[1], rectW, rectH)
         GLES30.glUniform1i(fShowOriginal, if (showOriginal) 1 else 0)
         GLES30.glUniform1i(fHasSubjectMask, if (hasSubjectMask) 1 else 0)
 
@@ -853,8 +884,22 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private fun uploadSourceBitmap(bmp: Bitmap) {
         imageWidth = bmp.width.coerceAtLeast(1)
         imageHeight = bmp.height.coerceAtLeast(1)
+        val upload = toSrgbArgb(bmp)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTexId)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        // Tekstur yang sama dialokasikan ulang, jadi memori foto lama otomatis dilepas driver
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, upload, 0)
+        if (upload !== bmp) upload.recycle()
+    }
+
+    /** Foto Display P3 / format lain dikonversi ke ARGB_8888 sRGB sebelum diunggah. */
+    private fun toSrgbArgb(bmp: Bitmap): Bitmap {
+        val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
+        if (bmp.config == Bitmap.Config.ARGB_8888 && bmp.colorSpace == srgb) return bmp
+        val readable = if (bmp.config == Bitmap.Config.HARDWARE) bmp.copy(Bitmap.Config.ARGB_8888, false) else bmp
+        val out = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
+        Canvas(out).drawBitmap(readable, 0f, 0f, null)
+        if (readable !== bmp) readable.recycle()
+        return out
     }
 
     private fun ensureRenderFbo(width: Int, height: Int) {
