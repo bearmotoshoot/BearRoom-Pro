@@ -16,6 +16,9 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
+        // Pangkas resource bahasa yang tidak dipakai ("in" = kode resource Android untuk Indonesia)
+        resourceConfigurations += listOf("en", "in", "id")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -66,8 +69,6 @@ android {
     androidResources {
         // Jangan kompres model ONNX agar mmap load dari assets instan & hemat RAM
         noCompress += listOf("onnx", "ort")
-        // Pangkas resource bahasa bawaan library yang tidak dipakai agar APK lebih ramping
-        localeFilters += listOf("id", "en")
     }
 
     packaging {
