@@ -160,6 +160,8 @@ data class EditorUiState(
     val activeMaskIndex: Int = -1,
     val showMaskOverlay: Boolean = true,
     val maskBrushSize: Float = 42f,
+    /** 0 = kuas nonaktif (layer objek), 1 = tambah, 2 = hapus. */
+    val maskBrushMode: Int = 0,
     val showObjectPicker: Boolean = false,
     val pendingMaskOp: MaskOperation = MaskOperation.ADD,
     val tapSelectActive: Boolean = false,
@@ -1133,6 +1135,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(maskSubTab = subTab) }
     }
 
+    fun setMaskBrushMode(mode: Int) {
+        _uiState.update { it.copy(maskBrushMode = mode.coerceIn(0, 2)) }
+    }
+
     fun setMaskBrushSize(size: Float) {
         _uiState.update { it.copy(maskBrushSize = size.coerceIn(14f, 110f)) }
     }
@@ -1274,13 +1280,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val src = _uiState.value.currentBitmap ?: return
         if (strokes.isEmpty()) return
 
-        val aw = minOf(640, src.width).coerceAtLeast(64)
+        val aw = minOf(1024, src.width).coerceAtLeast(64)
         val ah = (aw.toFloat() * src.height / src.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
         val existing = layerMaskBitmaps[layer.id]
         val bmp = if (existing != null && !existing.isRecycled && existing.width == aw && existing.height == ah) {
             existing
         } else {
             Bitmap.createBitmap(aw, ah, Bitmap.Config.ARGB_8888).also {
+                // Pertahankan isi masker lama bila ukurannya berbeda
+                if (existing != null && !existing.isRecycled) {
+                    Canvas(it).drawBitmap(existing, null, RectF(0f, 0f, aw.toFloat(), ah.toFloat()), Paint(Paint.FILTER_BITMAP_FLAG))
+                }
                 existing?.recycle()
                 layerMaskBitmaps[layer.id] = it
             }
@@ -1292,7 +1302,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
-            strokeWidth = (strokes.first().radius * 2f * aw).coerceAtLeast(6f)
+            strokeWidth = (strokes.first().radius * 2f * aw).coerceAtLeast(4f)
+            maskFilter = android.graphics.BlurMaskFilter(3f, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            if (_uiState.value.maskBrushMode == 2) {
+                alpha = 255
+                xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT)
+            }
         }
         if (strokes.size == 1) {
             val pt = strokes.first()
@@ -1325,8 +1340,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch(Dispatchers.Default) {
-            val aw = firstValid.width.coerceIn(64, 640)
-            val ah = firstValid.height.coerceIn(64, 640)
+            val aw = firstValid.width.coerceIn(64, 1024)
+            val ah = firstValid.height.coerceIn(64, 2048)
             val plane = aw * ah
             val rArr = IntArray(plane)
             val gArr = IntArray(plane)
@@ -1421,15 +1436,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     geminiKeys = cfg.indexedGeminiKeys()
                 )
             }
+            val failure = segmenter.lastError
+            if (failure != null) {
+                maskBmp?.recycle()
+                _uiState.update {
+                    it.copy(
+                        isSegmenting = false,
+                        segmentBackend = segmenter.activeBackend,
+                        aiDiagnostics = CloudAiClient.getDiagnostics(cfg),
+                        statusMessage = failure
+                    )
+                }
+                return@launch
+            }
             val bounds = maskBmp?.let { computeNormalizedMaskBounds(it) }
             val cx = bounds?.centerX() ?: 0.5f
             val cy = bounds?.centerY() ?: 0.5f
-            val rx = bounds?.let { ((it.width()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
-            val ry = bounds?.let { ((it.height()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
 
             val layerId = UUID.randomUUID().toString()
             if (maskBmp != null && bmp != null) {
-                val aw = minOf(640, bmp.width).coerceAtLeast(64)
+                val aw = minOf(1024, bmp.width).coerceAtLeast(64)
                 val ah = (aw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
                 val scaled = Bitmap.createScaledBitmap(maskBmp, aw, ah, true)
                 maskBmp.recycle()
@@ -1445,8 +1471,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 inverted = false,
                 centerX = cx,
                 centerY = cy,
-                radiusX = rx,
-                radiusY = ry
+                radiusX = 0f,
+                radiusY = 0f
             )
             updateEdit(recordHistory = true) { it.copy(masks = it.masks + layer) }
             _uiState.update {
@@ -1499,11 +1525,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val bounds = computeNormalizedMaskBounds(maskBmp)
             val cx = bounds?.centerX() ?: 0.5f
             val cy = bounds?.centerY() ?: 0.5f
-            val rx = bounds?.let { ((it.width()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
-            val ry = bounds?.let { ((it.height()) * 0.5f).coerceIn(0.08f, 0.5f) } ?: 0.26f
 
             val layerId = UUID.randomUUID().toString()
-            val aw = minOf(640, bmp.width).coerceAtLeast(64)
+            val aw = minOf(1024, bmp.width).coerceAtLeast(64)
             val ah = (aw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
             val scaled = Bitmap.createScaledBitmap(maskBmp, aw, ah, true)
             maskBmp.recycle()
@@ -1518,8 +1542,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 inverted = false,
                 centerX = cx,
                 centerY = cy,
-                radiusX = rx,
-                radiusY = ry
+                radiusX = 0f,
+                radiusY = 0f
             )
             updateEdit(recordHistory = true) { it.copy(masks = it.masks + layer) }
             _uiState.update {
@@ -1568,7 +1592,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 useOnline = useOnline,
                 geminiKeys = cfg.indexedGeminiKeys()
             )
-            val sw = minOf(640, bmp.width).coerceAtLeast(64)
+            val failure = segmenter.lastError
+            if (failure != null) {
+                seg.recycle()
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(isSegmenting = false, statusMessage = failure) }
+                }
+                return@launch
+            }
+            val sw = minOf(1024, bmp.width).coerceAtLeast(64)
             val sh = (sw.toFloat() * bmp.height / bmp.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(64)
             val scaled = Bitmap.createScaledBitmap(seg, sw, sh, true)
             seg.recycle()

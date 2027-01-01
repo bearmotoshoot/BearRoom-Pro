@@ -1177,39 +1177,72 @@ fun EditorScreen(
                                 .padding(horizontal = 12.dp, vertical = 5.dp)
                         )
                     }
-                } else if (activeMask != null && activeMask.type == MaskType.BRUSH) {
+                } else if (activeMask != null && (activeMask.type == MaskType.BRUSH ||
+                        (activeMask.type == MaskType.OBJECT && state.maskBrushMode != 0))) {
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
                             .pointerInput(activeMaskIdx, activeMask.id, state.maskBrushSize) {
-                                detectDragGestures(
-                                    onDragStart = { start ->
-                                        activeMaskBrushPoints.clear()
-                                        activeMaskBrushPoints.add(start)
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        activeMaskBrushPoints.add(change.position)
-                                    },
-                                    onDragEnd = {
-                                        val rect = curPhotoRect
-                                        if (activeMaskBrushPoints.isNotEmpty() && rect.width > 1f && rect.height > 1f) {
-                                            val rNorm = (state.maskBrushSize / rect.width).coerceIn(0.01f, 0.25f)
-                                            val pts = activeMaskBrushPoints.map { pt ->
-                                                MaskPoint(
-                                                    x = rect.toNormX(pt.x),
-                                                    y = rect.toNormY(pt.y),
-                                                    radius = rNorm
-                                                )
-                                            }
-                                            activeMaskBrushPoints.clear()
-                                            viewModel.paintMaskBrushStroke(activeMaskIdx, pts)
-                                        } else {
-                                            activeMaskBrushPoints.clear()
+                                val slopPx = viewConfiguration.touchSlop
+                                awaitEachGesture {
+                                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                    firstDown.consume()
+                                    val downPos = firstDown.position
+                                    var pinchActive = false
+                                    var dragStarted = false
+                                    activeMaskBrushPoints.clear()
+
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.filter { it.pressed }
+                                        if (pressed.isEmpty()) {
+                                            event.changes.forEach { it.consume() }
+                                            break
                                         }
-                                    },
-                                    onDragCancel = { activeMaskBrushPoints.clear() }
-                                )
+                                        if (pressed.size >= 2) {
+                                            // 2 jari: zoom & pan, coretan kuas dibatalkan
+                                            pinchActive = true
+                                            activeMaskBrushPoints.clear()
+                                            zoom = (zoom * event.calculateZoom()).coerceIn(1f, 8f)
+                                            if (zoom <= 1.02f) {
+                                                panX = 0f; panY = 0f
+                                            } else {
+                                                val pan = event.calculatePan()
+                                                val vw = size.width.toFloat().coerceAtLeast(1f)
+                                                val vh = size.height.toFloat().coerceAtLeast(1f)
+                                                panX = (panX + (pan.x / vw) * 2f).coerceIn(-2.5f, 2.5f)
+                                                panY = (panY - (pan.y / vh) * 2f).coerceIn(-2.5f, 2.5f)
+                                            }
+                                            event.changes.forEach { it.consume() }
+                                            continue
+                                        }
+                                        if (pinchActive) {
+                                            pressed.forEach { it.consume() }
+                                            continue
+                                        }
+                                        val ch = pressed.first()
+                                        ch.consume()
+                                        if (!dragStarted && (ch.position - downPos).getDistance() > slopPx) {
+                                            dragStarted = true
+                                            activeMaskBrushPoints.add(downPos)
+                                        }
+                                        if (dragStarted) activeMaskBrushPoints.add(ch.position)
+                                    }
+
+                                    if (!pinchActive) {
+                                        // Ketukan tanpa geser menghasilkan satu titik kuas
+                                        if (activeMaskBrushPoints.isEmpty()) activeMaskBrushPoints.add(downPos)
+                                        val rect = curPhotoRect
+                                        if (rect.width > 1f && rect.height > 1f) {
+                                            val rNorm = (state.maskBrushSize * 0.5f / rect.width).coerceIn(0.003f, 0.25f)
+                                            val pts = activeMaskBrushPoints.map { pt ->
+                                                MaskPoint(x = rect.toNormX(pt.x), y = rect.toNormY(pt.y), radius = rNorm)
+                                            }
+                                            viewModel.paintMaskBrushStroke(activeMaskIdx, pts)
+                                        }
+                                    }
+                                    activeMaskBrushPoints.clear()
+                                }
                             }
                     ) {
                         if (activeMaskBrushPoints.isNotEmpty()) {
@@ -1220,7 +1253,7 @@ fun EditorScreen(
                             }
                             drawPath(
                                 path = path,
-                                color = BearColors.PrimaryCyan.copy(alpha = 0.55f),
+                                color = (if (state.maskBrushMode == 2) androidx.compose.ui.graphics.Color.White else BearColors.PrimaryCyan).copy(alpha = 0.55f),
                                 style = Stroke(width = state.maskBrushSize, cap = StrokeCap.Round, join = StrokeJoin.Round)
                             )
                         }
@@ -2247,7 +2280,41 @@ fun EditorScreen(
                                                 PrecisionSlider("Target Hue", activeMask.colorHue, 0f..360f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorHue = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Target Hue Mask") }, defaultValue = 200f, unit = "°")
                                                 PrecisionSlider("Rentang Warna", activeMask.colorRange, 5f..120f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(colorRange = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Rentang Warna Mask") }, defaultValue = 36f, unit = "°")
                                             }
+                                            MaskType.OBJECT -> {
+                                                androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                                                    androidx.compose.material3.FilterChip(
+                                                        selected = state.maskBrushMode == 0,
+                                                        onClick = { viewModel.setMaskBrushMode(0) },
+                                                        label = { Text("Geser") }
+                                                    )
+                                                    androidx.compose.material3.FilterChip(
+                                                        selected = state.maskBrushMode == 1,
+                                                        onClick = { viewModel.setMaskBrushMode(1) },
+                                                        label = { Text("Tambah") }
+                                                    )
+                                                    androidx.compose.material3.FilterChip(
+                                                        selected = state.maskBrushMode == 2,
+                                                        onClick = { viewModel.setMaskBrushMode(2) },
+                                                        label = { Text("Hapus") }
+                                                    )
+                                                }
+                                                if (state.maskBrushMode != 0) {
+                                                    PrecisionSlider("Ukuran Kuas", state.maskBrushSize, 14f..110f, { viewModel.setMaskBrushSize(it) }, defaultValue = 42f, unit = " px")
+                                                }
+                                            }
                                             MaskType.BRUSH -> {
+                                                androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
+                                                    androidx.compose.material3.FilterChip(
+                                                        selected = state.maskBrushMode != 2,
+                                                        onClick = { viewModel.setMaskBrushMode(1) },
+                                                        label = { Text("Tambah") }
+                                                    )
+                                                    androidx.compose.material3.FilterChip(
+                                                        selected = state.maskBrushMode == 2,
+                                                        onClick = { viewModel.setMaskBrushMode(2) },
+                                                        label = { Text("Hapus") }
+                                                    )
+                                                }
                                                 PrecisionSlider("Ukuran Kuas", state.maskBrushSize, 14f..110f, { viewModel.setMaskBrushSize(it) }, defaultValue = 42f, unit = " px")
                                                 PrecisionSlider("Aliran (Flow)", activeMask.flow, 10f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(flow = v) } }, onValueChangeStart = startHistory, onValueChangeFinished = { commitHistory("Ubah Flow Mask") }, defaultValue = 80f, unit = "%")
                                             }
