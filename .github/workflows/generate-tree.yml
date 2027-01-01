@@ -1,0 +1,64 @@
+name: Generate Repo Tree
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tree:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate directory tree
+        run: |
+          python3 -c '
+          import os
+
+          IGNORE_DIRS = {".git", "node_modules", "dist", "build", ".gradle", "out", ".next", "__pycache__"}
+          IGNORE_FILES = {"repo-tree.txt", "package-lock.json", "yarn.lock"}
+
+          def build_tree(dir_path, prefix=""):
+              entries = []
+              for name in sorted(os.listdir(dir_path)):
+                  full_path = os.path.join(dir_path, name)
+                  if os.path.isdir(full_path):
+                      if name not in IGNORE_DIRS:
+                          entries.append((name, True, full_path))
+                  else:
+                      if name not in IGNORE_FILES:
+                          entries.append((name, False, full_path))
+
+              lines = []
+              for i, (name, is_dir, full_path) in enumerate(entries):
+                  is_last = (i == len(entries) - 1)
+                  connector = "└── " if is_last else "├── "
+                  lines.append(f"{prefix}{connector}{name}{'/' if is_dir else ''}")
+                  if is_dir:
+                      extension = "    " if is_last else "│   "
+                      lines.extend(build_tree(full_path, prefix + extension))
+              return lines
+
+          tree_output = ["."] + build_tree(".")
+          with open("repo-tree.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(tree_output) + "\n")
+          '
+
+      - name: Commit and push repo-tree.txt
+        run: |
+          git config --local user.email "github-actions[bot]@github.com"
+          git config --local user.name "github-actions[bot]"
+          git add repo-tree.txt
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update repo-tree.txt [skip ci]"
+            git push
+          else
+            echo "Tidak ada perubahan struktur file."
+          fi
