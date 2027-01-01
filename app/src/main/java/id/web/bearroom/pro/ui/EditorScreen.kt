@@ -451,7 +451,7 @@ fun EditorScreen(
             )
 
             // Pratinjau Lapisan Teks Bebas di Atas Kanvas (terpisah dari Watermark Ekspor)
-            if (state.activeEdit.textLayers.isNotEmpty() && !showOriginal) {
+            if (state.activeEdit.textLayers.isNotEmpty() && !showOriginal) Isolate {
                 Box(modifier = Modifier.fillMaxSize()) {
                     state.activeEdit.textLayers.forEach { layer ->
                         val ff = when (layer.fontFamily) {
@@ -489,7 +489,7 @@ fun EditorScreen(
             }
 
             // Overlay Pipet WB
-            if (state.wbPickMode && state.activeTab == EditorTab.COLOR) {
+            if (state.wbPickMode && state.activeTab == EditorTab.COLOR) Isolate {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -516,7 +516,7 @@ fun EditorScreen(
             }
 
             // Overlay Targeted Color Picker (ketuk & geser vertikal untuk saturasi kanal warna HSL)
-            if (state.targetColorPickMode && state.activeTab == EditorTab.COLOR) {
+            if (state.targetColorPickMode && state.activeTab == EditorTab.COLOR) Isolate {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -557,7 +557,7 @@ fun EditorScreen(
             }
 
             // Overlay Garis Geser Split Before/After (terkunci akurat ke area foto)
-            if (state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP && !state.wbPickMode && !state.targetColorPickMode) {
+            if (state.splitCompare && state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP && !state.wbPickMode && !state.targetColorPickMode) Isolate {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
@@ -576,7 +576,7 @@ fun EditorScreen(
             }
 
             // Overlay Interaktif Hapus AI Auto-Generatif (Kuas ACTION_UP, Ketuk Objek & Clone Stamp)
-            if (state.activeTab == EditorTab.HEAL) {
+            if (state.activeTab == EditorTab.HEAL) Isolate {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
@@ -712,7 +712,7 @@ fun EditorScreen(
             }
 
             // Overlay Interaktif Bingkai Potong / Transform Perspektif 4 Sudut (akurat pada batas foto)
-            if (state.activeTab == EditorTab.CROP) {
+            if (state.activeTab == EditorTab.CROP) Isolate {
                 val crop = state.activeEdit.crop
                 Canvas(
                     modifier = Modifier
@@ -873,7 +873,7 @@ fun EditorScreen(
             }
 
             // Overlay Interaktif Masking (Tap-Select Objek, Kuas Mask, Radial, & Linear Handles akurat pada area foto)
-            if (state.activeTab == EditorTab.MASKING && !showOriginal) {
+            if (state.activeTab == EditorTab.MASKING && !showOriginal) Isolate {
                 val activeMaskIdx = state.activeMaskIndex
                 val activeMask = state.activeEdit.masks.getOrNull(activeMaskIdx)
                 if (state.tapSelectActive) {
@@ -1051,7 +1051,7 @@ fun EditorScreen(
             }
 
             // Overlay Interaktif Fokus Blur Lensa (ketuk/geser titik fokus di kanvas akurat pada area foto)
-            if (state.activeTab == EditorTab.LENS_BLUR && state.activeEdit.lensBlur.mode != LensBlurMode.OFF && !showOriginal) {
+            if (state.activeTab == EditorTab.LENS_BLUR && state.activeEdit.lensBlur.mode != LensBlurMode.OFF && !showOriginal) Isolate {
                 val lb = state.activeEdit.lensBlur
                 Canvas(
                     modifier = Modifier
@@ -1107,7 +1107,7 @@ fun EditorScreen(
             }
 
             // Kartu Info EXIF Ringkas (hanya tampil saat tombol (i) di bilah atas diketuk)
-            if (state.showInfoOverlay) {
+            if (state.showInfoOverlay) Isolate {
                 val info = state.activePhotoExifInfo
                 Column(
                     modifier = Modifier
@@ -1132,7 +1132,7 @@ fun EditorScreen(
             }
 
             // Histogram RGB Lengkap di Pojok Kanan Atas + Segitiga Clipping
-            if (state.showHistogram) {
+            if (state.showHistogram) Isolate {
                 HistogramView(
                     rBins = hist.first,
                     gBins = hist.second,
@@ -1148,7 +1148,7 @@ fun EditorScreen(
             }
 
             // Tombol Bandingkan & Split mengambang ringan di pojok kiri bawah kanvas
-            if (state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP) {
+            if (state.activeTab != EditorTab.HEAL && state.activeTab != EditorTab.CROP) Isolate {
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -1211,7 +1211,7 @@ fun EditorScreen(
                 )
             }
 
-            if (state.isSegmenting) {
+            if (state.isSegmenting) Isolate {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1348,7 +1348,7 @@ fun EditorScreen(
             ) {
                 val edit = state.activeEdit
                 when (state.activeTab) {
-                    EditorTab.LIGHT -> {
+                    EditorTab.LIGHT -> Isolate {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1389,7 +1389,7 @@ fun EditorScreen(
                             )
                         }
                     }
-                    EditorTab.COLOR -> {
+                    EditorTab.COLOR -> Isolate {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1506,7 +1506,7 @@ fun EditorScreen(
                             }
                         }
                     }
-                    EditorTab.EFFECTS -> {
+                    EditorTab.EFFECTS -> Isolate {
                         PrecisionSlider("Tekstur", edit.texture, -100f..100f, { v -> viewModel.updateEdit { it.copy(texture = v) } })
                         PrecisionSlider("Kejernihan", edit.clarity, -100f..100f, { v -> viewModel.updateEdit { it.copy(clarity = v) } })
                         PrecisionSlider("Hilangkan Kabut", edit.dehaze, -100f..100f, { v -> viewModel.updateEdit { it.copy(dehaze = v) } })
@@ -1517,7 +1517,7 @@ fun EditorScreen(
                         LrSectionLabel("Optik")
                         PrecisionSlider("Distorsi Lensa", edit.lensDistortion, -100f..100f, { v -> viewModel.updateEdit { it.copy(lensDistortion = v) } })
                     }
-                    EditorTab.DETAIL -> {
+                    EditorTab.DETAIL -> Isolate {
                         LrSectionLabel("Penajaman")
                         PrecisionSlider("Penajaman", edit.sharpenAmount, 0f..150f, { v -> viewModel.updateEdit { it.copy(sharpenAmount = v) } })
                         PrecisionSlider("Radius", edit.sharpenRadius, 0.5f..3f, { v -> viewModel.updateEdit { it.copy(sharpenRadius = v) } }, defaultValue = 1f, decimals = 1)
@@ -1527,7 +1527,7 @@ fun EditorScreen(
                         PrecisionSlider("Reduksi Noise", edit.noiseLuminance, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseLuminance = v) } })
                         PrecisionSlider("Noise Warna", edit.noiseColor, 0f..100f, { v -> viewModel.updateEdit { it.copy(noiseColor = v) } })
                     }
-                    EditorTab.MASKING -> {
+                    EditorTab.MASKING -> Isolate {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1716,7 +1716,7 @@ fun EditorScreen(
                             }
                         }
                     }
-                    EditorTab.LENS_BLUR -> {
+                    EditorTab.LENS_BLUR -> Isolate {
                         val blurModes = listOf(
                             LensBlurMode.OFF to "Mati",
                             LensBlurMode.AUTO_SUBJECT to "Subjek",
@@ -1787,7 +1787,7 @@ fun EditorScreen(
                             PrecisionSlider("Sudut Tilt", edit.lensBlur.tiltAngleDeg, -90f..90f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(tiltAngleDeg = v)) } }, unit = "°")
                         }
                     }
-                    EditorTab.HEAL -> {
+                    EditorTab.HEAL -> Isolate {
                         val healModes = HealMode.entries
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1913,7 +1913,7 @@ fun EditorScreen(
                             }
                         }
                     }
-                    EditorTab.TEXT -> {
+                    EditorTab.TEXT -> Isolate {
                         val layers = edit.textLayers
                         val activeLayer = layers.firstOrNull { it.id == state.activeTextLayerId } ?: layers.firstOrNull()
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1980,7 +1980,7 @@ fun EditorScreen(
                             }
                         }
                     }
-                    EditorTab.CROP -> {
+                    EditorTab.CROP -> Isolate {
                         // Header Potong autentik Lightroom Mobile: Batal | Auto | Terapkan
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2138,7 +2138,7 @@ fun EditorScreen(
                             )
                         }
                     }
-                    EditorTab.PRESETS -> {
+                    EditorTab.PRESETS -> Isolate {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2484,6 +2484,15 @@ fun EditorScreen(
             onDismiss = { viewModel.setSettingsOpen(false) }
         )
     }
+}
+
+/**
+ * Memisahkan blok UI ke method bytecode tersendiri agar EditorScreen tidak melewati
+ * batas 64 KB per method JVM ("Method too large"). Tidak menambah layout apa pun.
+ */
+@Composable
+private fun Isolate(content: @Composable () -> Unit) {
+    content()
 }
 
 private data class PhotoDisplayRect(
