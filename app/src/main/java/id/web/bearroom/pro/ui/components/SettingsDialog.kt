@@ -268,7 +268,7 @@ fun SettingsDialog(
                             modifier = Modifier.weight(1f).height(34.dp),
                             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
-                            Text("Terapkan ke 11 Slot", color = androidx.compose.ui.graphics.Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Terapkan ke 11 Slot", color = BearColors.Background, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                         }
                         Button(
                             onClick = {

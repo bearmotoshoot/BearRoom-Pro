@@ -65,7 +65,7 @@ fun PrecisionSlider(
     val span = (range.endInclusive - range.start).coerceAtLeast(0.01f)
     val step = remember(range, decimals, tapStep) {
         tapStep ?: when {
-            span <= 12f && decimals >= 2 -> 0.30f // Pencahayaan (-5..+5 EV) -> +0.30 EV per tap
+            span <= 12f && decimals >= 2 -> 0.10f // Pencahayaan (-5..+5 EV) -> +0.10 EV per klik
             span <= 6f && decimals >= 1 -> 0.2f   // Radius / Zoom kecil
             span <= 20f -> 1f
             span <= 160f -> 5f

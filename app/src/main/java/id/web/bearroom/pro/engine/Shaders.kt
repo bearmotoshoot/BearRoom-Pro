@@ -454,10 +454,11 @@ float hash12(vec2 p) {
 
 float evalBlurFactor(vec2 uv) {
     if (uBlurMode == 0 || uBlurAmount <= 0.001) return 0.0;
-    vec2 d = uv - uFocusCenter;
+    vec2 topDownUv = vec2(uv.x, 1.0 - uv.y);
+    vec2 d = topDownUv - uFocusCenter;
     float f = max(uBlurFeather, 0.08);
     if (uBlurMode == 3 && uHasSubjectMask == 1) {
-        float subj = texture(uSubjectMaskTex, clamp(vUv, 0.0, 1.0)).r;
+        float subj = texture(uSubjectMaskTex, clamp(topDownUv, 0.0, 1.0)).r;
         float edgeLow = max(0.05, 0.5 - f * 0.45);
         float edgeHigh = min(0.95, 0.5 + f * 0.45);
         return (1.0 - smoothstep(edgeLow, edgeHigh, subj)) * uBlurAmount;
@@ -568,8 +569,9 @@ void main() {
 
     if (uVisualizeDepth == 1 && uBlurMode != 0) {
         float vis = clamp(blurF / max(uBlurAmount, 0.01), 0.0, 1.0);
-        vec3 depthTint = mix(vec3(0.133, 0.827, 0.933), vec3(0.98, 0.55, 0.16), vis);
-        outColor = mix(outColor, depthTint, 0.36);
+        // Visualisasi fokus ala Lightroom: Hangat (oranye/emas) = area tajam, Ungu = area bokeh
+        vec3 depthTint = mix(vec3(0.98, 0.62, 0.18), vec3(0.56, 0.36, 0.88), vis);
+        outColor = mix(outColor, depthTint, 0.38);
     }
 
     // Vignette

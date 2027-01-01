@@ -43,6 +43,9 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.BlurOn
+import androidx.compose.material.icons.outlined.Brightness6
+import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Colorize
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Crop
@@ -52,8 +55,11 @@ import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Gradient
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Landscape
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Redo
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RotateLeft
@@ -64,6 +70,7 @@ import androidx.compose.material.icons.outlined.Style
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material.icons.outlined.UploadFile
@@ -83,6 +90,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -110,6 +118,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -163,6 +172,7 @@ fun EditorScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var confirmResetAll by remember { mutableStateOf(false) }
     var cropBeforeSnapshot by remember { mutableStateOf(state.activeEdit.crop) }
+    var lastBlurMode by remember { mutableStateOf(LensBlurMode.AUTO_SUBJECT) }
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
     val activeBrushPoints = remember { mutableStateListOf<Offset>() }
     val activeMaskBrushPoints = remember { mutableStateListOf<Offset>() }
@@ -328,7 +338,7 @@ fun EditorScreen(
                     shape = RoundedCornerShape(6.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                 ) {
-                    Text("Ekspor", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Ekspor", color = BearColors.Background, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Box {
                     IconButton(onClick = { showOverflowMenu = true }, modifier = Modifier.size(36.dp)) {
@@ -502,7 +512,7 @@ fun EditorScreen(
                 ) {
                     Text(
                         text = "Ketuk area netral (putih/abu) untuk White Balance",
-                        color = Color.White,
+                        color = BearColors.Background,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
@@ -543,7 +553,7 @@ fun EditorScreen(
                 ) {
                     Text(
                         text = "Sentuh warna lalu geser atas/bawah untuk atur saturasi",
-                        color = Color.White,
+                        color = BearColors.Background,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
@@ -889,7 +899,7 @@ fun EditorScreen(
                     ) {
                         Text(
                             text = "Ketuk objek yang ingin di-masking",
-                            color = Color.White,
+                            color = BearColors.Background,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
@@ -1374,7 +1384,7 @@ fun EditorScreen(
                         }
                         LrDivider()
                         if (state.lightSubTab == 0) {
-                            PrecisionSlider("Pencahayaan", edit.exposure, -5f..5f, { v -> viewModel.updateEdit { it.copy(exposure = v) } }, unit = " EV", decimals = 2)
+                            PrecisionSlider("Pencahayaan", edit.exposure, -5f..5f, { v -> viewModel.updateEdit { it.copy(exposure = v) } }, unit = " EV", decimals = 2, tapStep = 0.1f)
                             PrecisionSlider("Kontras", edit.contrast, -100f..100f, { v -> viewModel.updateEdit { it.copy(contrast = v) } })
                             LrDivider()
                             PrecisionSlider("Sorotan", edit.highlights, -100f..100f, { v -> viewModel.updateEdit { it.copy(highlights = v) } })
@@ -1541,7 +1551,7 @@ fun EditorScreen(
                                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                     modifier = Modifier.height(30.dp)
                                 ) {
-                                    Text("+ Mask Baru", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("+ Mask Baru", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 if (edit.masks.isNotEmpty()) {
                                     Text(
@@ -1552,6 +1562,7 @@ fun EditorScreen(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(BearColors.SurfaceElevated)
+                                            .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
                                             .clickable { viewModel.openObjectDetection(MaskOperation.SUBTRACT) }
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
                                     )
@@ -1584,55 +1595,78 @@ fun EditorScreen(
                         LrDivider()
 
                         if (edit.masks.isEmpty()) {
-                            LrSectionLabel("Pilih Otomatis (${state.segmentBackend})")
+                            LrSectionLabel("Pilih Otomatis AI (${state.segmentBackend})")
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                FilterChip(selected = false, onClick = { viewModel.applyDetectedObject(DetectedObjectType.FULL_SUBJECT) }, label = { Text("Subjek", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.applyDetectedObject(DetectedObjectType.SKY) }, label = { Text("Langit", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.applyDetectedObject(DetectedObjectType.BACKGROUND) }, label = { Text("Latar", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.startMaskTapSelect() }, label = { Text("Ketuk Objek", fontSize = 11.sp) })
+                                LrMaskToolCard(Icons.Outlined.PersonOutline, "Subjek") { viewModel.applyDetectedObject(DetectedObjectType.FULL_SUBJECT) }
+                                LrMaskToolCard(Icons.Outlined.Cloud, "Langit") { viewModel.applyDetectedObject(DetectedObjectType.SKY) }
+                                LrMaskToolCard(Icons.Outlined.Landscape, "Latar") { viewModel.applyDetectedObject(DetectedObjectType.BACKGROUND) }
+                                LrMaskToolCard(Icons.Outlined.TouchApp, "Ketuk Objek") { viewModel.startMaskTapSelect() }
                             }
                             LrSectionLabel("Manual & Rentang")
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.BRUSH) }, label = { Text("Kuas", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.RADIAL) }, label = { Text("Radial", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LINEAR) }, label = { Text("Linear", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.LUMA_RANGE) }, label = { Text("Luma", fontSize = 11.sp) })
-                                FilterChip(selected = false, onClick = { viewModel.addMask(MaskType.COLOR_RANGE) }, label = { Text("Warna", fontSize = 11.sp) })
+                                LrMaskToolCard(Icons.Outlined.Brush, "Kuas") { viewModel.addMask(MaskType.BRUSH) }
+                                LrMaskToolCard(Icons.Outlined.RadioButtonUnchecked, "Radial") { viewModel.addMask(MaskType.RADIAL) }
+                                LrMaskToolCard(Icons.Outlined.Gradient, "Linear") { viewModel.addMask(MaskType.LINEAR) }
+                                LrMaskToolCard(Icons.Outlined.Brightness6, "Luma") { viewModel.addMask(MaskType.LUMA_RANGE) }
+                                LrMaskToolCard(Icons.Outlined.Palette, "Warna") { viewModel.addMask(MaskType.COLOR_RANGE) }
                             }
                         } else {
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 edit.masks.forEachIndexed { idx, layer ->
                                     val isSel = state.activeMaskIndex == idx
+                                    val opColor = if (layer.operation == MaskOperation.SUBTRACT) BearColors.Danger else BearColors.PrimaryCyan
                                     Row(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
+                                            .clip(RoundedCornerShape(7.dp))
                                             .background(if (isSel) BearColors.CyanGlow else BearColors.SurfaceElevated)
-                                            .border(1.dp, if (isSel) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
+                                            .border(1.dp, if (isSel) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(7.dp))
                                             .clickable { viewModel.selectMask(idx) }
                                             .padding(horizontal = 8.dp, vertical = 5.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(opColor.copy(alpha = 0.18f))
+                                                .border(0.8.dp, opColor.copy(alpha = 0.65f), RoundedCornerShape(4.dp)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = if (layer.operation == MaskOperation.SUBTRACT) "−" else "+",
+                                                color = opColor,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
                                         Text(
                                             text = if (layer.inverted) "${layer.name} (Inv)" else layer.name,
-                                            color = if (isSel) BearColors.PrimaryCyan else BearColors.TextPrimary,
+                                            color = if (isSel) BearColors.TextPrimary else BearColors.TextSecondary,
                                             fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Medium
+                                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1
                                         )
                                         Icon(
                                             if (layer.visible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
                                             "Visibilitas",
-                                            tint = if (layer.visible) BearColors.TextPrimary else BearColors.TextSecondary,
+                                            tint = if (layer.visible) BearColors.TextPrimary else BearColors.TextSecondary.copy(alpha = 0.5f),
                                             modifier = Modifier.size(14.dp).clickable { viewModel.toggleMaskVisibility(idx) }
                                         )
                                         Icon(
@@ -1653,19 +1687,34 @@ fun EditorScreen(
                                     text = "+ Kuas",
                                     color = BearColors.TextSecondary,
                                     fontSize = 10.5.sp,
-                                    modifier = Modifier.clickable { viewModel.addMask(MaskType.BRUSH) }.padding(horizontal = 6.dp, vertical = 4.dp)
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(BearColors.Surface)
+                                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable { viewModel.addMask(MaskType.BRUSH) }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
                                 )
                                 Text(
                                     text = "+ Radial",
                                     color = BearColors.TextSecondary,
                                     fontSize = 10.5.sp,
-                                    modifier = Modifier.clickable { viewModel.addMask(MaskType.RADIAL) }.padding(horizontal = 6.dp, vertical = 4.dp)
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(BearColors.Surface)
+                                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable { viewModel.addMask(MaskType.RADIAL) }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
                                 )
                                 Text(
                                     text = "+ Linear",
                                     color = BearColors.TextSecondary,
                                     fontSize = 10.5.sp,
-                                    modifier = Modifier.clickable { viewModel.addMask(MaskType.LINEAR) }.padding(horizontal = 6.dp, vertical = 4.dp)
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(BearColors.Surface)
+                                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable { viewModel.addMask(MaskType.LINEAR) }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
                                 )
                             }
 
@@ -1680,7 +1729,7 @@ fun EditorScreen(
                                 LrDivider()
                                 when (state.maskSubTab) {
                                     0 -> {
-                                        PrecisionSlider("Pencahayaan", activeMask.adjustments.exposure, -4f..4f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(exposure = v)) } }, unit = " EV", decimals = 2)
+                                        PrecisionSlider("Pencahayaan", activeMask.adjustments.exposure, -4f..4f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(exposure = v)) } }, unit = " EV", decimals = 2, tapStep = 0.1f)
                                         PrecisionSlider("Kontras", activeMask.adjustments.contrast, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(contrast = v)) } })
                                         PrecisionSlider("Sorotan", activeMask.adjustments.highlights, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(highlights = v)) } })
                                         PrecisionSlider("Bayangan", activeMask.adjustments.shadows, -100f..100f, { v -> viewModel.updateMaskLayer(activeMaskIdx) { it.copy(adjustments = it.adjustments.copy(shadows = v)) } })
@@ -1717,74 +1766,150 @@ fun EditorScreen(
                         }
                     }
                     EditorTab.LENS_BLUR -> Isolate {
-                        val blurModes = listOf(
-                            LensBlurMode.OFF to "Mati",
-                            LensBlurMode.AUTO_SUBJECT to "Subjek",
-                            LensBlurMode.RADIAL to "Radial",
-                            LensBlurMode.TILT_SHIFT to "Tilt-Shift"
+                        val isEnabled = edit.lensBlur.mode != LensBlurMode.OFF
+                        val lrSwitchColors = SwitchDefaults.colors(
+                            checkedThumbColor = BearColors.Background,
+                            checkedTrackColor = BearColors.PrimaryCyan,
+                            uncheckedThumbColor = BearColors.TextSecondary,
+                            uncheckedTrackColor = BearColors.SurfaceElevated,
+                            uncheckedBorderColor = BearColors.Border
                         )
-                        LrSubTabRow(
-                            tabs = blurModes.map { it.second },
-                            selectedIndex = blurModes.indexOfFirst { it.first == edit.lensBlur.mode }.coerceAtLeast(0),
-                            onSelect = { idx -> viewModel.setLensBlurMode(blurModes[idx].first) }
-                        )
-                        LrDivider()
-                        if (edit.lensBlur.mode != LensBlurMode.OFF) {
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("Terapkan Blur Lensa", color = BearColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 Text(
-                                    text = "Peta Fokus",
-                                    color = if (edit.lensBlur.visualizeDepth) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (edit.lensBlur.visualizeDepth) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (edit.lensBlur.visualizeDepth) BearColors.CyanGlow else BearColors.SurfaceElevated)
-                                        .clickable { viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(visualizeDepth = !it.lensBlur.visualizeDepth)) } }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    text = if (isEnabled) "Ketuk atau geser titik fokus di foto" else "Aktifkan untuk efek bokeh & kedalaman",
+                                    color = BearColors.TextSecondary,
+                                    fontSize = 10.sp
                                 )
-                                if (edit.lensBlur.mode == LensBlurMode.AUTO_SUBJECT) {
-                                    Text(
-                                        text = "Perbarui Subjek",
-                                        color = BearColors.PrimaryCyan,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(BearColors.SurfaceElevated)
-                                            .clickable { viewModel.computeLensBlurSubjectMask() }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
+                            }
+                            Switch(
+                                checked = isEnabled,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) {
+                                        viewModel.setLensBlurMode(lastBlurMode)
+                                    } else {
+                                        if (edit.lensBlur.mode != LensBlurMode.OFF) lastBlurMode = edit.lensBlur.mode
+                                        viewModel.setLensBlurMode(LensBlurMode.OFF)
+                                    }
+                                },
+                                colors = lrSwitchColors
+                            )
+                        }
+                        if (isEnabled) {
+                            val activeModes = listOf(
+                                LensBlurMode.AUTO_SUBJECT to "Subjek",
+                                LensBlurMode.RADIAL to "Radial",
+                                LensBlurMode.TILT_SHIFT to "Tilt-Shift"
+                            )
+                            LrSubTabRow(
+                                tabs = activeModes.map { it.second },
+                                selectedIndex = activeModes.indexOfFirst { it.first == edit.lensBlur.mode }.coerceAtLeast(0),
+                                onSelect = { idx ->
+                                    lastBlurMode = activeModes[idx].first
+                                    viewModel.setLensBlurMode(activeModes[idx].first)
                                 }
+                            )
+                            LrDivider()
+                            PrecisionSlider(
+                                "Kekuatan Blur",
+                                edit.lensBlur.amount,
+                                0f..100f,
+                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(amount = v)) } }
+                            )
+                            LrDivider()
+                            LrSectionLabel("Bokeh")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 listOf(0 to "Bulat", 1 to "Poligon", 2 to "Swirl").forEach { (shapeIdx, shapeLbl) ->
-                                    val sel = edit.lensBlur.bokehShape == shapeIdx
-                                    Text(
-                                        text = shapeLbl,
-                                        color = if (sel) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (sel) BearColors.CyanGlow else Color.Transparent)
-                                            .clickable { viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehShape = shapeIdx)) } }
-                                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                                    LrBokehShapeCard(
+                                        shapeIdx = shapeIdx,
+                                        label = shapeLbl,
+                                        selected = edit.lensBlur.bokehShape == shapeIdx,
+                                        onClick = { viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehShape = shapeIdx)) } },
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
                             }
-                        }
-                        PrecisionSlider("Kekuatan Blur", edit.lensBlur.amount, 0f..100f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(amount = v)) } })
-                        PrecisionSlider("Sorotan Bokeh", edit.lensBlur.bokehBoost, 0f..100f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehBoost = v)) } }, defaultValue = 35f)
-                        PrecisionSlider("Transisi (Feather)", edit.lensBlur.feather, 0f..100f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(feather = v)) } }, defaultValue = 45f)
-                        if (edit.lensBlur.mode == LensBlurMode.RADIAL) {
+                            PrecisionSlider(
+                                "Sorotan Bokeh",
+                                edit.lensBlur.bokehBoost,
+                                0f..100f,
+                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehBoost = v)) } },
+                                defaultValue = 35f
+                            )
                             LrDivider()
-                            PrecisionSlider("Area Fokus", edit.lensBlur.focusRadiusX * 100f, 8f..65f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusX = v / 100f, focusRadiusY = v / 100f)) } }, defaultValue = 26f, unit = "%")
-                        } else if (edit.lensBlur.mode == LensBlurMode.TILT_SHIFT) {
+                            LrSectionLabel("Rentang Fokus")
+                            PrecisionSlider(
+                                "Transisi (Feather)",
+                                edit.lensBlur.feather,
+                                0f..100f,
+                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(feather = v)) } },
+                                defaultValue = 45f
+                            )
+                            if (edit.lensBlur.mode == LensBlurMode.RADIAL) {
+                                PrecisionSlider(
+                                    "Area Fokus",
+                                    edit.lensBlur.focusRadiusX * 100f,
+                                    8f..65f,
+                                    { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusX = v / 100f, focusRadiusY = v / 100f)) } },
+                                    defaultValue = 26f,
+                                    unit = "%"
+                                )
+                            } else if (edit.lensBlur.mode == LensBlurMode.TILT_SHIFT) {
+                                PrecisionSlider(
+                                    "Lebar Fokus",
+                                    edit.lensBlur.focusRadiusY * 100f,
+                                    8f..60f,
+                                    { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusY = v / 100f)) } },
+                                    defaultValue = 26f,
+                                    unit = "%"
+                                )
+                                PrecisionSlider(
+                                    "Sudut Tilt",
+                                    edit.lensBlur.tiltAngleDeg,
+                                    -90f..90f,
+                                    { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(tiltAngleDeg = v)) } },
+                                    unit = "°"
+                                )
+                            }
                             LrDivider()
-                            PrecisionSlider("Lebar Fokus", edit.lensBlur.focusRadiusY * 100f, 8f..60f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusY = v / 100f)) } }, defaultValue = 26f, unit = "%")
-                            PrecisionSlider("Sudut Tilt", edit.lensBlur.tiltAngleDeg, -90f..90f, { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(tiltAngleDeg = v)) } }, unit = "°")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text("Visualisasi Fokus", color = BearColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                    Text("Oranye = tajam · Ungu = blur", color = BearColors.TextSecondary, fontSize = 10.sp)
+                                }
+                                Switch(
+                                    checked = edit.lensBlur.visualizeDepth,
+                                    onCheckedChange = { checked ->
+                                        viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(visualizeDepth = checked)) }
+                                    },
+                                    colors = lrSwitchColors
+                                )
+                            }
+                            if (edit.lensBlur.mode == LensBlurMode.AUTO_SUBJECT) {
+                                Button(
+                                    onClick = { viewModel.computeLensBlurSubjectMask() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = BearColors.SurfaceElevated),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(34.dp)
+                                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(7.dp))
+                                ) {
+                                    Text("Perbarui Subjek AI", color = BearColors.PrimaryCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
                     EditorTab.HEAL -> Isolate {
@@ -1925,7 +2050,7 @@ fun EditorScreen(
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
-                                Text("+ Tambah Teks", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text("+ Tambah Teks", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                         if (layers.isNotEmpty()) {
@@ -1981,7 +2106,37 @@ fun EditorScreen(
                         }
                     }
                     EditorTab.CROP -> Isolate {
-                        // Header Potong autentik Lightroom Mobile: Batal | Auto | Terapkan
+                        // Baris 1 (Paling Atas): Pemilihan dimensi / rasio aspek ala Lightroom Mobile
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AspectRatioOption.entries.forEach { opt ->
+                                val sel = edit.crop.aspectRatio == opt
+                                Text(
+                                    text = opt.label,
+                                    color = if (sel) BearColors.Background else BearColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (sel) BearColors.PrimaryCyan else BearColors.SurfaceElevated)
+                                        .border(
+                                            width = 0.8.dp,
+                                            color = if (sel) BearColors.PrimaryCyan else BearColors.Border,
+                                            shape = RoundedCornerShape(6.dp)
+                                        )
+                                        .clickable { viewModel.setCropAspectRatio(opt) }
+                                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        LrDivider()
+                        // Baris 2: Aksi ringkas Potong: Batal | Auto Lurus | Reset | Terapkan
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1990,7 +2145,7 @@ fun EditorScreen(
                             Text(
                                 text = "Batal",
                                 color = BearColors.TextSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 modifier = Modifier
                                     .clickable {
                                         viewModel.updateEdit { it.copy(crop = cropBeforeSnapshot) }
@@ -1998,17 +2153,31 @@ fun EditorScreen(
                                     }
                                     .padding(horizontal = 6.dp, vertical = 6.dp)
                             )
-                            Text(
-                                text = "Auto Lurus",
-                                color = BearColors.PrimaryCyan,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(BearColors.SurfaceElevated)
-                                    .clickable { viewModel.autoStraighten() }
-                                    .padding(horizontal = 12.dp, vertical = 5.dp)
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Auto Lurus",
+                                    color = BearColors.PrimaryCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(BearColors.SurfaceElevated)
+                                        .border(0.8.dp, BearColors.Border, RoundedCornerShape(6.dp))
+                                        .clickable { viewModel.autoStraighten() }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                                Text(
+                                    text = "Reset",
+                                    color = BearColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier
+                                        .clickable {
+                                            viewModel.resetCrop()
+                                            zoom = 1f; panX = 0f; panY = 0f
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 5.dp)
+                                )
+                            }
                             Button(
                                 onClick = {
                                     cropBeforeSnapshot = edit.crop
@@ -2019,24 +2188,7 @@ fun EditorScreen(
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
-                                Text("Terapkan", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        LrDivider()
-                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AspectRatioOption.entries.forEach { opt ->
-                                val sel = edit.crop.aspectRatio == opt
-                                Text(
-                                    text = opt.label,
-                                    color = if (sel) Color.White else BearColors.TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (sel) BearColors.PrimaryCyan else BearColors.SurfaceElevated)
-                                        .clickable { viewModel.setCropAspectRatio(opt) }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
+                                Text("Terapkan", color = BearColors.Background, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                         PrecisionSlider("Putar (Luruskan)", edit.crop.rotationDeg, -45f..45f, { v -> viewModel.updateEdit { it.copy(crop = it.crop.copy(rotationDeg = v)) } }, unit = "°", decimals = 1)
@@ -2070,17 +2222,6 @@ fun EditorScreen(
                                 onClick = { viewModel.toggleFlipVertical() },
                                 leadingIcon = { Icon(Icons.Outlined.SwapVert, null, tint = if (edit.crop.flipVertical) BearColors.PrimaryCyan else BearColors.TextSecondary, modifier = Modifier.size(14.dp)) },
                                 label = { Text("Balik V", fontSize = 11.sp) }
-                            )
-                            Text(
-                                text = "Reset",
-                                color = BearColors.PrimaryCyan,
-                                fontSize = 11.sp,
-                                modifier = Modifier
-                                    .clickable {
-                                        viewModel.resetCrop()
-                                        zoom = 1f; panX = 0f; panY = 0f
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                         LrDivider()
@@ -2344,7 +2485,7 @@ fun EditorScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
                             modifier = Modifier.height(48.dp)
                         ) {
-                            Text("Cari", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Cari", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     Text(
@@ -2565,5 +2706,100 @@ private fun LrSubTabRow(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun LrMaskToolCard(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(74.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(BearColors.SurfaceElevated)
+            .border(0.8.dp, BearColors.Border, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = BearColors.PrimaryCyan,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = label,
+            color = BearColors.TextPrimary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun LrBokehShapeCard(
+    shapeIdx: Int,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val strokeColor = if (selected) BearColors.PrimaryCyan else BearColors.TextSecondary
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) BearColors.CyanGlow else BearColors.SurfaceElevated)
+            .border(
+                width = if (selected) 1.2.dp else 0.8.dp,
+                color = if (selected) BearColors.PrimaryCyan else BearColors.Border,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Canvas(modifier = Modifier.size(22.dp)) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val r = size.minDimension * 0.36f
+            val sw = 1.6.dp.toPx()
+            when (shapeIdx) {
+                0 -> drawCircle(color = strokeColor, radius = r, center = Offset(cx, cy), style = Stroke(sw))
+                1 -> {
+                    val path = Path()
+                    for (i in 0 until 6) {
+                        val angle = Math.toRadians((i * 60 - 30).toDouble())
+                        val px = cx + (kotlin.math.cos(angle) * r).toFloat()
+                        val py = cy + (kotlin.math.sin(angle) * r).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                    drawPath(path = path, color = strokeColor, style = Stroke(sw))
+                }
+                else -> {
+                    drawOval(
+                        color = strokeColor,
+                        topLeft = Offset(cx - r * 1.15f, cy - r * 0.65f),
+                        size = Size(r * 2.3f, r * 1.3f),
+                        style = Stroke(sw)
+                    )
+                    drawCircle(color = strokeColor, radius = r * 0.25f, center = Offset(cx, cy))
+                }
+            }
+        }
+        Text(
+            text = label,
+            color = if (selected) BearColors.TextPrimary else BearColors.TextSecondary,
+            fontSize = 10.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1
+        )
     }
 }

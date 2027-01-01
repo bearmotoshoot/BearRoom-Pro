@@ -408,7 +408,7 @@ fun WorkspaceScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text("+ Impor Foto", color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("+ Impor Foto", color = BearColors.Background, fontWeight = FontWeight.Bold)
                         }
                         Button(
                             onClick = onImportFolder,
@@ -516,7 +516,7 @@ fun WorkspaceScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (photo.selectedInWorkspace) {
-                                        Icon(Icons.Outlined.Check, null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                        Icon(Icons.Outlined.Check, null, tint = BearColors.Background, modifier = Modifier.size(12.dp))
                                     }
                                 }
                             }
@@ -617,9 +617,9 @@ fun WorkspaceScreen(
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.weight(1.4f)
                     ) {
-                        Icon(Icons.Outlined.Download, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Outlined.Download, null, tint = BearColors.Background, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Ekspor (${state.selectedCount})", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("Ekspor (${state.selectedCount})", color = BearColors.Background, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                     IconButton(onClick = { viewModel.removeSelectedFromWorkspace() }) {
                         Icon(Icons.Outlined.RemoveCircleOutline, "Keluarkan dari Daftar", tint = BearColors.Danger)
@@ -646,7 +646,7 @@ fun WorkspaceScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("+ Impor Foto", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("+ Impor Foto", color = BearColors.Background, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
         }

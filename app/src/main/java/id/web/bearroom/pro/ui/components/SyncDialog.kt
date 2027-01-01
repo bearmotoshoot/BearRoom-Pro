@@ -92,7 +92,7 @@ fun SyncDialog(
                 onClick = onConfirm,
                 colors = ButtonDefaults.buttonColors(containerColor = BearColors.PrimaryCyan)
             ) {
-                Text(if (isCopyMode) "Salin Setelan" else "Sinkronkan", color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.SemiBold)
+                Text(if (isCopyMode) "Salin Setelan" else "Sinkronkan", color = BearColors.Background, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
@@ -114,7 +114,7 @@ private fun CheckRow(title: String, subtitle: String, checked: Boolean, onChange
             onCheckedChange = onChange,
             colors = CheckboxDefaults.colors(
                 checkedColor = BearColors.PrimaryCyan,
-                checkmarkColor = androidx.compose.ui.graphics.Color.White,
+                checkmarkColor = BearColors.Background,
                 uncheckedColor = BearColors.Border
             )
         )

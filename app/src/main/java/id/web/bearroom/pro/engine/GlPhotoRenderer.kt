@@ -76,6 +76,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var progGrade: Int = 0
     private var progFinish: Int = 0
     private var quadVao: Int = 0
+    private var quadScreenVao: Int = 0
 
     // Cached uniform locations (Grade pass)
     private var gZoomPanScale = -1
@@ -171,11 +172,20 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var fBokehShape = -1
     private var fVisualizeDepth = -1
 
+    // Quad untuk membaca Android Bitmap (v=0 di atas) ke FBO OpenGL (v=0 di bawah) & untuk export glReadPixels
     private val quadCoords = floatArrayOf(
         -1f, -1f, 0f, 1f,
          1f, -1f, 1f, 1f,
         -1f,  1f, 0f, 0f,
          1f,  1f, 1f, 0f
+    )
+
+    // Quad tegak lurus untuk menampilkan FBO OpenGL (v=0 di bawah, v=1 di atas) ke layar Android
+    private val quadCoordsScreen = floatArrayOf(
+        -1f, -1f, 0f, 0f,
+         1f, -1f, 1f, 0f,
+        -1f,  1f, 0f, 1f,
+         1f,  1f, 1f, 1f
     )
 
     private val lutBytes = ByteArray(256 * 4)
@@ -229,7 +239,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES30.glClearColor(0.035f, 0.035f, 0.043f, 1f) // #09090B Carbon Black
+        GLES30.glClearColor(0.055f, 0.055f, 0.055f, 1f) // #0E0E0E Neutral Lightroom Charcoal
         progGrade = linkProgram(Shaders.VERTEX_QUAD, Shaders.FRAGMENT_CORE_GRADE)
         progFinish = linkProgram(Shaders.VERTEX_QUAD, Shaders.FRAGMENT_FINISH)
         cacheUniformLocations()
@@ -349,7 +359,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
         GLES30.glUniform1i(fSubjectMaskTex, 1)
-        drawQuad()
+        drawScreenQuad()
     }
 
     fun renderTileToPixels(
@@ -819,27 +829,39 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     }
 
     private fun initQuad() {
+        quadVao = createQuadVao(quadCoords)
+        quadScreenVao = createQuadVao(quadCoordsScreen)
+    }
+
+    private fun createQuadVao(coords: FloatArray): Int {
         val vaoArr = IntArray(1)
         val vboArr = IntArray(1)
         GLES30.glGenVertexArrays(1, vaoArr, 0)
         GLES30.glGenBuffers(1, vboArr, 0)
-        quadVao = vaoArr[0]
-        val fb: FloatBuffer = ByteBuffer.allocateDirect(quadCoords.size * 4)
+        val vao = vaoArr[0]
+        val fb: FloatBuffer = ByteBuffer.allocateDirect(coords.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(quadCoords); position(0)
+                put(coords); position(0)
             }
-        GLES30.glBindVertexArray(quadVao)
+        GLES30.glBindVertexArray(vao)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboArr[0])
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, quadCoords.size * 4, fb, GLES30.GL_STATIC_DRAW)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, coords.size * 4, fb, GLES30.GL_STATIC_DRAW)
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
         GLES30.glBindVertexArray(0)
+        return vao
     }
 
     private fun drawQuad() {
         GLES30.glBindVertexArray(quadVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun drawScreenQuad() {
+        GLES30.glBindVertexArray(quadScreenVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
     }
