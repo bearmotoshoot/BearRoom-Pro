@@ -22,12 +22,14 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Offline AI Generative Eraser:
- * 1. Utama: MI-GAN v2 (`assets/models/migan_pipeline_v2.onnx`, ~28 MB) — cepat & akurat untuk objek besar seperti motor.
- * 2. Opsional: LaMa (`assets/models/lama_fp32.onnx`) jika tersedia.
- * 3. Fallback: TeleaInpainter.
+ * Offline & Online AI Generative Eraser:
+ * 1. Online: Cloudflare FLUX.2 Klein (Smart Crop 512/768).
+ * 2. Utama Offline: MI-GAN v2 (`assets/models/migan_pipeline_v2.onnx`, ~28 MB) dengan Morphological Dilation & Box-Blur Feathering nyata.
+ * 3. Opsional: LaMa (`assets/models/lama_fp32.onnx`) jika tersedia.
+ * 4. Fallback: TeleaInpainter.
  */
 class OnnxInpainter(private val context: Context) {
 
@@ -50,8 +52,9 @@ class OnnxInpainter(private val context: Context) {
         private const val CLOUDFLARE_SMALL_PATCH = 512
         private const val CLOUDFLARE_LARGE_PATCH = 768
         private const val CLOUDFLARE_PAD_RATIO = 0.25f
-        private const val PADDING_RATIO = 0.45f
-        private const val FEATHER_RADIUS_PX = 14
+        private const val PADDING_RATIO = 0.65f
+        private const val DILATE_RADIUS_BASE_PX = 12
+        private const val FEATHER_RADIUS_BASE_PX = 10
     }
 
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
@@ -108,13 +111,6 @@ class OnnxInpainter(private val context: Context) {
         }
     }
 
-    /**
-     * Menghapus objek di area [mask] (alpha > 32) dari [source].
-     * Mode Online: Smart Crop persegi (512×512 atau 768×768 untuk area besar) dengan padding 25%,
-     * kirim ke Cloudflare FLUX.2 Klein (`flux-2-klein-4b` standar, `flux-2-klein-9b` regenerasi),
-     * resize kembali ke dimensi crop asli, lalu feathered blend 14px.
-     * Jika kedua akun Cloudflare gagal/habis kuota, otomatis fallback ke MI-GAN v2 offline.
-     */
     suspend fun eraseObject(
         source: Bitmap,
         mask: Bitmap,
@@ -125,7 +121,13 @@ class OnnxInpainter(private val context: Context) {
         inpaintPrompt: String = CloudAiClient.FLUX_ERASE_PROMPT
     ): Bitmap = withContext(Dispatchers.Default) {
         lastFallbackToastMessage = null
-        val dilatedMask = dilateMask(mask, radius = 4)
+
+        // Skala radius dilasi proporsional dengan resolusi foto agar tepi & bayangan objek tertutup rapat
+        val scaleFactor = (max(source.width, source.height) / 1200f).coerceIn(0.6f, 2.0f)
+        val dilatePx = (DILATE_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(6, 24)
+        val featherPx = (FEATHER_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(5, 20)
+
+        val dilatedMask = dilateMaskMorphological(mask, radius = dilatePx)
         val bounds = findMaskBounds(dilatedMask) ?: run {
             if (!dilatedMask.isRecycled) dilatedMask.recycle()
             return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
@@ -135,19 +137,22 @@ class OnnxInpainter(private val context: Context) {
         val bh = bounds.height().coerceAtLeast(32)
         val tryOnline = useOnline && cloudflareSlots.any { it.isValid } && CloudAiClient.isNetworkConnected(context)
 
-        // Smart Crop persegi 25% padding untuk Cloudflare agar irit Neurons & tetap tajam
-        val padRatio = if (tryOnline) CLOUDFLARE_PAD_RATIO else (PADDING_RATIO + (variationSeed % 4) * 0.10f)
-        val padX = (bw * padRatio).toInt().coerceAtLeast(24)
-        val padY = (bh * padRatio).toInt().coerceAtLeast(24)
-        val cropSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(if (tryOnline) 256 else 160)
-        val jitterX = if (!tryOnline && variationSeed > 0) ((variationSeed % 3) - 1) * (padX / 5) else 0
-        val jitterY = if (!tryOnline && variationSeed > 0) (((variationSeed / 2) % 3) - 1) * (padY / 5) else 0
+        val padRatio = if (tryOnline) CLOUDFLARE_PAD_RATIO else (PADDING_RATIO + (variationSeed % 4) * 0.12f)
+        val padX = (bw * padRatio).toInt().coerceAtLeast(36)
+        val padY = (bh * padRatio).toInt().coerceAtLeast(36)
+        val desiredSide = max(bw + padX * 2, bh + padY * 2).coerceAtLeast(if (tryOnline) 256 else 224)
+
+        val jitterX = if (!tryOnline && variationSeed > 0) ((variationSeed % 3) - 1) * (padX / 4) else 0
+        val jitterY = if (!tryOnline && variationSeed > 0) (((variationSeed / 2) % 3) - 1) * (padY / 4) else 0
         val cx = bounds.centerX() + jitterX
         val cy = bounds.centerY() + jitterY
 
-        val maxSideClamped = min(cropSide, max(source.width, source.height))
-        val actualW = min(maxSideClamped, source.width).coerceAtLeast(1)
-        val actualH = min(maxSideClamped, source.height).coerceAtLeast(1)
+        // Jaga kotak crop tetap 1:1 (persegi) dengan dibatasi sisi terpendek foto agar MI-GAN tidak mendistorsi rasio
+        val minImgSide = min(source.width, source.height)
+        val actualSide = min(desiredSide, minImgSide).coerceAtLeast(1)
+        val actualW = if (desiredSide > minImgSide) min(desiredSide, source.width) else actualSide
+        val actualH = if (desiredSide > minImgSide) min(desiredSide, source.height) else actualSide
+
         val left = (cx - actualW / 2).coerceIn(0, (source.width - actualW).coerceAtLeast(0))
         val top = (cy - actualH / 2).coerceIn(0, (source.height - actualH).coerceAtLeast(0))
 
@@ -210,12 +215,17 @@ class OnnxInpainter(private val context: Context) {
                 }
             }
 
-            // Tempel hasil ke resolusi asli dengan feathered Gaussian/Blur edge blending 14px
+            // Tempel hasil ke resolusi asli dengan box-blur feathering piksel nyata
             val result = source.copy(Bitmap.Config.ARGB_8888, true)
-            featheredMask = featherMask(maskCrop, radius = FEATHER_RADIUS_PX)
+            featheredMask = featherMaskBoxBlur(maskCrop, radius = featherPx)
             blendedPatch = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888)
             val patchCanvas = Canvas(blendedPatch)
-            patchCanvas.drawBitmap(inpaintedCrop, null, Rect(0, 0, actualW, actualH), Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+            patchCanvas.drawBitmap(
+                inpaintedCrop,
+                null,
+                Rect(0, 0, actualW, actualH),
+                Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+            )
             val xferPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             }
@@ -239,10 +249,6 @@ class OnnxInpainter(private val context: Context) {
         }
     }
 
-    /**
-     * Membuat potongan persegi 512×512 / 768×768 dengan sorotan visual mask semi-transparan
-     * agar FLUX.2 Klein mengenali tepat objek yang harus dihapus.
-     */
     private fun buildHighlightedCloudPatch(srcCrop: Bitmap, maskCrop: Bitmap, targetSize: Int): Bitmap {
         val scaledSrc = Bitmap.createScaledBitmap(srcCrop, targetSize, targetSize, true)
         val scaledMask = Bitmap.createScaledBitmap(maskCrop, targetSize, targetSize, true)
@@ -263,7 +269,7 @@ class OnnxInpainter(private val context: Context) {
 
     /**
      * MI-GAN v2 Pipeline (`migan_pipeline_v2.onnx`):
-     * - `image`: uint8 [1, 3, 512, 512] CHW RGB [0..255]
+     * - `image`: uint8 [1, 3, 512, 512] CHW RGB [0..255] (piksel area mask diisi neutral gray 127 agar tidak bocor)
      * - `mask`:  uint8 [1, 1, 512, 512] (0 = area dihapus/inpaint, 255 = dipertahankan)
      */
     private fun runMiganInference(srcCrop: Bitmap, maskCrop: Bitmap): Bitmap {
@@ -283,13 +289,19 @@ class OnnxInpainter(private val context: Context) {
         val maskBuf = ByteBuffer.allocateDirect(plane).order(ByteOrder.nativeOrder())
 
         for (i in 0 until plane) {
-            val px = pixels[i]
-            imgBuf.put(i, Color.red(px).toByte())
-            imgBuf.put(plane + i, Color.green(px).toByte())
-            imgBuf.put(2 * plane + i, Color.blue(px).toByte())
-
             val erase = Color.alpha(mPixels[i]) > 32
-            maskBuf.put(i, if (erase) 0.toByte() else 255.toByte())
+            if (erase) {
+                imgBuf.put(i, 127.toByte())
+                imgBuf.put(plane + i, 127.toByte())
+                imgBuf.put(2 * plane + i, 127.toByte())
+                maskBuf.put(i, 0.toByte())
+            } else {
+                val px = pixels[i]
+                imgBuf.put(i, Color.red(px).toByte())
+                imgBuf.put(plane + i, Color.green(px).toByte())
+                imgBuf.put(2 * plane + i, Color.blue(px).toByte())
+                maskBuf.put(i, 255.toByte())
+            }
         }
         imgBuf.position(0)
         maskBuf.position(0)
@@ -393,17 +405,63 @@ class OnnxInpainter(private val context: Context) {
         return outputBitmap
     }
 
-    private fun dilateMask(mask: Bitmap, radius: Int): Bitmap {
+    /**
+     * Morphological Dilation piksel nyata menggunakan separable box filter + threshold
+     * (menggantikan BlurMaskFilter yang tidak bekerja pada drawBitmap di Android).
+     */
+    private fun dilateMaskMorphological(mask: Bitmap, radius: Int): Bitmap {
         val w = mask.width
         val h = mask.height
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = Canvas(out)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            isFilterBitmap = true
-            maskFilter = android.graphics.BlurMaskFilter(radius.toFloat(), android.graphics.BlurMaskFilter.Blur.SOLID)
+        val px = IntArray(w * h)
+        mask.getPixels(px, 0, w, 0, 0, w, h)
+
+        val alpha = IntArray(w * h) { if (Color.alpha(px[it]) > 32) 255 else 0 }
+        val tmp = IntArray(w * h)
+        boxBlurAlpha(alpha, tmp, lineCount = h, len = w, lineStride = w, step = 1, r = radius)
+        boxBlurAlpha(tmp, alpha, lineCount = w, len = h, lineStride = 1, step = w, r = radius)
+
+        for (i in alpha.indices) {
+            // Threshold rendah (> 8) melebarkan area putih secara nyata ke segala arah sejauh ~radius piksel
+            val a = if (alpha[i] > 8) 255 else 0
+            px[i] = Color.argb(a, 255, 255, 255)
         }
-        c.drawBitmap(mask, 0f, 0f, p)
-        return out
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Penghalusan tepi masker (Feathering) piksel nyata dengan 2-pass separable box blur. */
+    private fun featherMaskBoxBlur(mask: Bitmap, radius: Int): Bitmap {
+        val w = mask.width
+        val h = mask.height
+        val px = IntArray(w * h)
+        mask.getPixels(px, 0, w, 0, 0, w, h)
+
+        val alpha = IntArray(w * h) { Color.alpha(px[it]) }
+        val tmp = IntArray(w * h)
+        repeat(2) {
+            boxBlurAlpha(alpha, tmp, lineCount = h, len = w, lineStride = w, step = 1, r = radius)
+            boxBlurAlpha(tmp, alpha, lineCount = w, len = h, lineStride = 1, step = w, r = radius)
+        }
+
+        for (i in alpha.indices) {
+            px[i] = Color.argb(alpha[i].coerceIn(0, 255), 255, 255, 255)
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun boxBlurAlpha(
+        src: IntArray, dst: IntArray, lineCount: Int, len: Int, lineStride: Int, step: Int, r: Int
+    ) {
+        val window = 2 * r + 1
+        for (line in 0 until lineCount) {
+            val start = line * lineStride
+            var sum = 0
+            for (i in -r..r) sum += src[start + i.coerceIn(0, len - 1) * step]
+            for (i in 0 until len) {
+                dst[start + i * step] = sum / window
+                sum += src[start + (i + r + 1).coerceAtMost(len - 1) * step] -
+                    src[start + (i - r).coerceAtLeast(0) * step]
+            }
+        }
     }
 
     private fun findMaskBounds(mask: Bitmap): Rect? {
@@ -426,19 +484,6 @@ class OnnxInpainter(private val context: Context) {
             }
         }
         return if (maxX >= minX && maxY >= minY) Rect(minX, minY, maxX, maxY) else null
-    }
-
-    private fun featherMask(mask: Bitmap, radius: Int): Bitmap {
-        val w = mask.width
-        val h = mask.height
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = Canvas(out)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            isFilterBitmap = true
-            maskFilter = android.graphics.BlurMaskFilter(radius.toFloat(), android.graphics.BlurMaskFilter.Blur.NORMAL)
-        }
-        c.drawBitmap(mask, 0f, 0f, p)
-        return out
     }
 
     fun close() {
