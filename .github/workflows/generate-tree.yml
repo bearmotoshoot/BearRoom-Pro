@@ -40,7 +40,8 @@ jobs:
               for i, (name, is_dir, full_path) in enumerate(entries):
                   is_last = (i == len(entries) - 1)
                   connector = "└── " if is_last else "├── "
-                  lines.append(f"{prefix}{connector}{name}{'/' if is_dir else ''}")
+                  suffix = "/" if is_dir else ""
+                  lines.append(f"{prefix}{connector}{name}{suffix}")
                   if is_dir:
                       extension = "    " if is_last else "│   "
                       lines.extend(build_tree(full_path, prefix + extension))
