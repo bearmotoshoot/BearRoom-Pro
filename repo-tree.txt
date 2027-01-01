@@ -37,6 +37,7 @@
 │           │                   │   ├── CullingAnalyzer.kt
 │           │                   │   ├── ExifHelper.kt
 │           │                   │   ├── GlPhotoRenderer.kt
+│           │                   │   ├── LamaModel.kt
 │           │                   │   ├── ObjectSegmenter.kt
 │           │                   │   ├── OnnxInpainter.kt
 │           │                   │   ├── Shaders.kt
