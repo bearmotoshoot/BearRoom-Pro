@@ -1,0 +1,119 @@
+.
+├── .env.example
+├── .github/
+│   └── workflows/
+│       ├── buat-keystore.yml
+│       ├── build-apk.yml
+│       └── generate-tree.yml
+├── .gitignore
+├── README_BUILD_APK.md
+├── app/
+│   ├── .github/
+│   │   └── workflows/
+│   │       └── build-apk.yml
+│   ├── build.gradle.kts
+│   ├── proguard-rules.pro
+│   └── src/
+│       └── main/
+│           ├── AndroidManifest.xml
+│           ├── java/
+│           │   └── id/
+│           │       └── web/
+│           │           └── bearroom/
+│           │               └── pro/
+│           │                   ├── BearRoomApp.kt
+│           │                   ├── MainActivity.kt
+│           │                   ├── data/
+│           │                   │   ├── AiKeyVault.kt
+│           │                   │   ├── EditState.kt
+│           │                   │   ├── PresetRepository.kt
+│           │                   │   └── WorkspaceDraftStore.kt
+│           │                   ├── engine/
+│           │                   │   ├── BatchExportManager.kt
+│           │                   │   ├── BatchExportService.kt
+│           │                   │   ├── CloudAiClient.kt
+│           │                   │   ├── CrashRecoveryHandler.kt
+│           │                   │   ├── CubeLutParser.kt
+│           │                   │   ├── CullingAnalyzer.kt
+│           │                   │   ├── ExifHelper.kt
+│           │                   │   ├── GlPhotoRenderer.kt
+│           │                   │   ├── ObjectSegmenter.kt
+│           │                   │   ├── OnnxInpainter.kt
+│           │                   │   ├── Shaders.kt
+│           │                   │   ├── TeleaInpainter.kt
+│           │                   │   ├── ToneCurveMath.kt
+│           │                   │   ├── WatermarkRenderer.kt
+│           │                   │   └── XmpPresetParser.kt
+│           │                   └── ui/
+│           │                       ├── EditorScreen.kt
+│           │                       ├── EditorViewModel.kt
+│           │                       ├── WorkspaceScreen.kt
+│           │                       ├── components/
+│           │                       │   ├── ColorWheelView.kt
+│           │                       │   ├── ExportSheet.kt
+│           │                       │   ├── HistogramView.kt
+│           │                       │   ├── PrecisionSlider.kt
+│           │                       │   ├── SettingsDialog.kt
+│           │                       │   ├── SyncDialog.kt
+│           │                       │   └── ToneCurveView.kt
+│           │                       └── theme/
+│           │                           └── BearRoomTheme.kt
+│           └── res/
+│               ├── drawable/
+│               │   ├── sample_alpine_sunrise_1798734057925.jpg
+│               │   ├── sample_coastal_road_1798734058024.jpg
+│               │   ├── sample_portrait_golden_1798734059065.jpg
+│               │   └── sample_street_twilight_1798734058456.jpg
+│               ├── values/
+│               │   ├── strings.xml
+│               │   └── themes.xml
+│               └── xml/
+│                   └── file_paths.xml
+├── build.gradle.kts
+├── gradle.properties
+├── index.html
+├── keystore.properties.example
+├── metadata.json
+├── package.json
+├── public/
+│   └── assets/
+│       └── aistudio/
+│           └── EditorViewModel_bdf4dcd2.kt
+├── scripts/
+│   └── generate-release-keystore.sh
+├── settings.gradle.kts
+├── src/
+│   ├── App.tsx
+│   ├── assets/
+│   │   └── images/
+│   │       ├── sample_alpine_sunrise_1798734057925.jpg
+│   │       ├── sample_coastal_road_1798734058024.jpg
+│   │       ├── sample_portrait_golden_1798734059065.jpg
+│   │       └── sample_street_twilight_1798734058456.jpg
+│   ├── components/
+│   │   ├── AndroidProjectExplorer.tsx
+│   │   ├── BuildGuideView.tsx
+│   │   ├── ColorWheelControl.tsx
+│   │   ├── ExportModal.tsx
+│   │   ├── HistogramOverlay.tsx
+│   │   ├── PhotoStudio.tsx
+│   │   ├── PrecisionSlider.tsx
+│   │   ├── SettingsModal.tsx
+│   │   ├── SyncModal.tsx
+│   │   └── ToneCurveEditor.tsx
+│   ├── data/
+│   │   └── androidProjectFiles.ts
+│   ├── index.css
+│   ├── main.tsx
+│   ├── types/
+│   │   └── editor.ts
+│   ├── utils/
+│   │   ├── cullingAnalyzer.ts
+│   │   ├── exifReader.ts
+│   │   ├── imageEngine.ts
+│   │   ├── lutParser.ts
+│   │   ├── xmpParser.ts
+│   │   └── zipBuilder.ts
+│   └── vite-env.d.ts
+├── tsconfig.json
+└── vite.config.ts
