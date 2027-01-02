@@ -94,8 +94,8 @@ class ObjectSegmenter(private val context: Context) {
             val opts = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 setIntraOpNumThreads(4)
-                runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
             }
+            CrashLog.step("YOLO: membuat sesi")
             ortSession = env.createSession(cachedModel.absolutePath, opts)
             activeBackend = "YOLOv8n-Seg AI Offline"
             true
@@ -448,6 +448,7 @@ class ObjectSegmenter(private val context: Context) {
             data[2 * plane + i] = Color.blue(c) / 255f
         }
 
+        CrashLog.step("YOLO: inferensi ${source.width}x${source.height}")
         var detRaw: Array<FloatArray>? = null
         var protos: Array<Array<FloatArray>>? = null
         val shape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
@@ -463,6 +464,7 @@ class ObjectSegmenter(private val context: Context) {
                 }
             }
         }
+        CrashLog.step("YOLO: inferensi selesai")
         val det = checkNotNull(detRaw) { "Output deteksi tidak dikenali" }
         val proto = checkNotNull(protos) { "Output prototype mask tidak ada" }
         return Inference(parseYoloDetections(det), proto, lb)

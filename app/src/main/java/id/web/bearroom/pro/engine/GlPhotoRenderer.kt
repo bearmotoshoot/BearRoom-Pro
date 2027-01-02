@@ -6,6 +6,7 @@ import android.graphics.ColorSpace
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
+import id.web.bearroom.pro.data.DetectedObjectType
 import id.web.bearroom.pro.data.ColorWheel
 import id.web.bearroom.pro.data.CurveMode
 import id.web.bearroom.pro.data.EditState
@@ -79,6 +80,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var bokehWidth: Int = 0
     private var bokehHeight: Int = 0
     private val bokehLoc = HashMap<String, Int>()
+    private var maskBounds = floatArrayOf(0f, 0f, 1f, 1f) // kiri, atas, kanan, bawah
     private var exportTexId: Int = 0
     private var exportWidth: Int = 0
     private var exportHeight: Int = 0
@@ -302,7 +304,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         bokehLoc.clear()
         listOf(
             "uTexture", "uDepthMap", "uTexelSize", "uBlurRadius", "uFocalDepth", "uFocusRange",
-            "uBokehBoost", "uHasDepthMap", "uFboRect", "uCropViewBounds", "uFocusCenter",
+            "uBokehBoost", "uHasDepthMap", "uGroundY", "uFboRect", "uCropViewBounds", "uFocusCenter",
             "uSubjRotRad", "uSubjFlip", "uSubjPerspective", "uSubjSrcAspect", "uSubjEffSize",
             "uSubjStraightenScale"
         ).forEach { bokehLoc[it] = GLES30.glGetUniformLocation(bokehProgramId, it) }
@@ -362,6 +364,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             if (!sBmp.isRecycled) {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthMaskTextureId)
                 GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sBmp, 0)
+                maskBounds = findBounds(sBmp)
                 hasDepthMask = true
             }
             pendingSubjectMask = null
@@ -982,6 +985,46 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
+    private fun findBounds(mask: Bitmap): FloatArray {
+        val w = mask.width
+        val h = mask.height
+        val row = IntArray(w)
+        var l = w; var t = h; var r = -1; var b = -1
+        for (y in 0 until h) {
+            mask.getPixels(row, 0, w, 0, y, w, 1)
+            var count = 0; var first = w; var last = -1
+            for (x in 0 until w) {
+                if (((row[x] shr 16) and 0xFF) > 127) {
+                    count++
+                    if (x < first) first = x
+                    last = x
+                }
+            }
+            if (count > w / 200) { // abaikan bintik kecil
+                l = minOf(l, first); r = maxOf(r, last); t = minOf(t, y); b = y
+            }
+        }
+        if (b < 0) return floatArrayOf(0f, 0f, 1f, 1f)
+        return floatArrayOf(l.toFloat() / w, t.toFloat() / h, (r + 1f) / w, (b + 1f) / h)
+    }
+
+    /** Tepi bawah subjek pada orientasi tampilan; -1 bila bidang pijakan tidak berlaku. */
+    private fun groundY(state: EditState): Float {
+        val type = state.lensBlur.subjectType
+        if (!hasDepthMask || state.lensFocalDepth < 0.5f ||
+            type == DetectedObjectType.BACKGROUND || type == DetectedObjectType.SKY
+        ) return -1f
+        val (l, t, r, b) = maskBounds.toList()
+        var top = t
+        var bottom = b
+        when (((state.crop.quarterTurns % 4) + 4) % 4) {
+            1 -> { top = l; bottom = r }
+            2 -> { top = 1f - b; bottom = 1f - t }
+            3 -> { top = 1f - r; bottom = 1f - l }
+        }
+        return if (state.crop.flipVertical) 1f - top else bottom
+    }
+
     private fun releaseBokehFbo() {
         if (bokehFboId == 0) return
         GLES30.glDeleteFramebuffers(1, intArrayOf(bokehFboId), 0)
@@ -1047,6 +1090,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1f(u("uSubjSrcAspect"), srcAspect)
         GLES30.glUniform2f(u("uSubjEffSize"), if (odd) 1f else srcAspect, if (odd) srcAspect else 1f)
         GLES30.glUniform1f(u("uSubjStraightenScale"), straighten)
+        GLES30.glUniform1f(u("uGroundY"), groundY(state))
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboColorTextureId)

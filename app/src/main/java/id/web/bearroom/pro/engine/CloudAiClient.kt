@@ -79,7 +79,7 @@ object CloudAiClient {
     const val CLOUDFLARE_MODEL_FAST = "@cf/black-forest-labs/flux-2-klein-4b"
     const val CLOUDFLARE_MODEL_QUALITY = "@cf/black-forest-labs/flux-2-klein-9b"
     const val FLUX_ERASE_PROMPT =
-        "Remove the highlighted/masked object completely and seamlessly reconstruct the natural background texture, lighting, and lines without leaving artifacts."
+        "Replace the solid magenta area with the natural background that belongs behind it, matching texture, lighting, perspective and lines. No magenta, no new objects. Keep everything else unchanged."
     private const val FLUX_LOCKED_STEPS = "4"
     private const val GEMINI_MAX_SIDE_PX = 768
     private const val GEMINI_COOLDOWN_MS = 60_000L

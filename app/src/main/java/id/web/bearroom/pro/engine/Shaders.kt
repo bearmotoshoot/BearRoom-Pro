@@ -735,6 +735,7 @@ uniform float uFocalDepth;
 uniform float uFocusRange;
 uniform float uBokehBoost;
 uniform int uHasDepthMap;
+uniform float uGroundY;      // tepi bawah subjek (0..1), negatif = nonaktif
 
 // Pemetaan potongan dan transformasi crop/rotasi ke koordinat mask
 uniform vec4 uFboRect;
@@ -763,7 +764,10 @@ float depthAt(vec2 uv) {
     float sn = sin(uSubjRotRad);
     vec2 m = vec2(q.x * cs + q.y * sn, -q.x * sn + q.y * cs) * clamp(uSubjStraightenScale, 0.2, 1.0);
     m = vec2(m.x / max(uSubjSrcAspect, 0.001), m.y) + 0.5;
-    return texture(uDepthMap, clamp(m, 0.0, 1.0)).r;
+    float d = texture(uDepthMap, clamp(m, 0.0, 1.0)).r;
+    // Bidang pijakan: area dari kaki subjek ke bawah dianggap sejarak dengan subjek
+    if (uGroundY >= 0.0) d = max(d, smoothstep(uGroundY - 0.18, uGroundY - 0.02, full.y));
+    return d;
 }
 
 float cocAt(vec2 uv) {

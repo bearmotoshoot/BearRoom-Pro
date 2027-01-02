@@ -52,7 +52,7 @@ class OnnxInpainter(private val context: Context) {
         private const val CLOUDFLARE_LARGE_PATCH = 768
         private const val CLOUDFLARE_PAD_RATIO = 0.25f
         private const val PADDING_RATIO = 0.65f
-        private const val DILATE_RADIUS_BASE_PX = 16
+        private const val DILATE_RADIUS_BASE_PX = 24
         private const val FEATHER_RADIUS_BASE_PX = 10
     }
 
@@ -122,7 +122,7 @@ class OnnxInpainter(private val context: Context) {
 
         // Skala radius dilasi proporsional dengan resolusi foto agar tepi & bayangan objek tertutup rapat
         val scaleFactor = (max(source.width, source.height) / 1200f).coerceIn(0.6f, 3.5f)
-        val dilatePx = (DILATE_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(10, 48)
+        val dilatePx = (DILATE_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(14, 64)
         val featherPx = (FEATHER_RADIUS_BASE_PX * scaleFactor).roundToInt().coerceIn(5, 20)
 
         val dilatedMask = dilateMaskMorphological(mask, radius = dilatePx)
@@ -262,9 +262,9 @@ class OnnxInpainter(private val context: Context) {
         val out = scaledSrc.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(out)
         val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(135, 255, 64, 129)
+            color = Color.rgb(255, 0, 255)
             colorFilter = android.graphics.PorterDuffColorFilter(
-                Color.argb(135, 255, 64, 129),
+                Color.rgb(255, 0, 255),
                 PorterDuff.Mode.SRC_IN
             )
         }
