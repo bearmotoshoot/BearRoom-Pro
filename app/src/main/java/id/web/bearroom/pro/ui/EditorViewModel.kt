@@ -308,8 +308,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }
-            runCatching { inpainter.initialize() }
-            runCatching { segmenter.initialize() }
             val snapshot = WorkspaceDraftStore.loadSnapshot(getApplication())
             val restored = snapshot.items.map { rec ->
                 PhotoItem(
@@ -345,6 +343,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     statusMessage = if (crashNote != null) "Draft dipulihkan otomatis setelah penutupan mendadak" else it.statusMessage
                 )
             }
+            draftRestored = true
+            saveDraftSync()
         }
         viewModelScope.launch {
             BatchExportController.progress.collect { prog ->
@@ -397,7 +397,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    @Volatile
+    private var draftRestored = false
+
     private fun saveDraftSync() {
+        if (!draftRestored) return
         val state = _uiState.value
         WorkspaceDraftStore.save(
             getApplication(),
@@ -1052,6 +1056,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun undo() {
+        val before = _uiState.value.activeEdit.inpaintVersion
         _uiState.update { state ->
             val photo = state.activePhoto ?: return@update state
             val prev = photo.undoStack.lastOrNull() ?: return@update state
@@ -1062,9 +1067,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
             state.copy(photos = state.photos.toMutableList().apply { set(state.activeIndex, updated) })
         }
+        syncInpaintBitmap(before)
+        scheduleAutoSave()
     }
 
     fun redo() {
+        val before = _uiState.value.activeEdit.inpaintVersion
         _uiState.update { state ->
             val photo = state.activePhoto ?: return@update state
             val next = photo.redoStack.lastOrNull() ?: return@update state
@@ -1075,6 +1083,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
             state.copy(photos = state.photos.toMutableList().apply { set(state.activeIndex, updated) })
         }
+        syncInpaintBitmap(before)
+        scheduleAutoSave()
     }
 
     fun setTab(tab: EditorTab) {
@@ -1907,7 +1917,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch(Dispatchers.Main) {
-            updateEdit { it.copy(inpaintVersion = it.inpaintVersion + 1) }
+            updateEdit(recordHistory = true, historyLabel = "Hapus AI") {
+                val next = it.inpaintVersion + 1
+                if (_uiState.value.activePhoto?.id == photoId) {
+                    runCatching { inpaintCacheFile(photoId).copyTo(inpaintVersionFile(photoId, next), overwrite = true) }
+                }
+                it.copy(inpaintVersion = next)
+            }
         }
     }
 
@@ -2222,8 +2238,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusMessage = "Setelan ditempel ke foto aktif") }
     }
 
+    private fun inpaintVersionFile(photoId: String, version: Int) =
+        File(inpaintCacheFile(photoId).parentFile, "${photoId}_v$version.png")
+
+    private fun syncInpaintBitmap(before: Int) {
+        val photo = _uiState.value.activePhoto ?: return
+        val target = photo.editState.inpaintVersion
+        if (target == before) return
+        cloneSaveJob?.cancel()
+        val current = inpaintCacheFile(photo.id)
+        if (target == 0) {
+            current.delete()
+        } else {
+            val saved = inpaintVersionFile(photo.id, target)
+            if (!saved.exists()) {
+                _uiState.update { it.copy(statusMessage = "Riwayat gambar Hapus AI ini sudah tidak tersedia") }
+                return
+            }
+            saved.copyTo(current, overwrite = true)
+        }
+        eraseUndoStack.clear()
+        lastPreEraseBitmap = null
+        lastEraseMask?.recycle()
+        lastEraseMask = null
+        _uiState.update { it.copy(canUndoErase = false, canRegenerateErase = false) }
+        loadActiveBitmap()
+    }
+
     fun resetAllEdits() {
+        val before = _uiState.value.activeEdit.inpaintVersion
         updateEdit(recordHistory = true) { EditState() }
+        syncInpaintBitmap(before)
         _uiState.update {
             it.copy(
                 selectedPresetId = null,
@@ -2371,30 +2416,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Urungkan (Undo) penghapusan otomatis terakhir */
-    fun undoLastErase() {
-        val prev = eraseUndoStack.removeLastOrNull() ?: return
-        lastPreEraseBitmap = null
-        lastEraseMask?.recycle()
-        lastEraseMask = null
-        _uiState.value.activePhoto?.let { p ->
-            viewModelScope.launch(Dispatchers.IO) {
-                if (eraseUndoStack.isEmpty()) {
-                    runCatching { inpaintCacheFile(p.id).delete() }
-                    withContext(Dispatchers.Main) { updateEdit { it.copy(inpaintVersion = 0) } }
-                } else {
-                    persistInpaintedBitmap(p.id, prev)
-                }
-            }
-        }
-        _uiState.update {
-            it.copy(
-                currentBitmap = prev,
-                canUndoErase = eraseUndoStack.isNotEmpty(),
-                canRegenerateErase = false,
-                statusMessage = "Penghapusan terakhir diurungkan"
-            )
-        }
-    }
+    fun undoLastErase() = undo()
 
     /** Regenerasi tambalan dengan sedikit variasi / seed baru */
     fun regenerateLastErase() {

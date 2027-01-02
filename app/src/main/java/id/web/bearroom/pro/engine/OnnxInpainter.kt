@@ -240,6 +240,12 @@ class OnnxInpainter(private val context: Context) {
             lastFallbackToastMessage = "Memori penuh saat memproses AI — memakai fallback cepat"
             return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
         } finally {
+            // LaMa sangat boros RAM: lepas setelah dipakai agar Masking/Blur tidak force close
+            if (modelKind == ModelKind.LAMA) {
+                ortSession?.close()
+                ortSession = null
+                modelKind = ModelKind.NONE
+            }
             if (!dilatedMask.isRecycled && dilatedMask !== mask) dilatedMask.recycle()
             srcCrop?.takeIf { it !== source && !it.isRecycled }?.recycle()
             maskCrop?.takeIf { it !== dilatedMask && it !== mask && !it.isRecycled }?.recycle()

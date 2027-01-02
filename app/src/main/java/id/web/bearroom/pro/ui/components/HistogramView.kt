@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,7 +42,7 @@ fun HistogramView(
             .padding(4.dp)
     ) {
         Canvas(modifier = Modifier.matchParentSize()) {
-            fun drawArea(bins: FloatArray, color: Color) {
+            fun drawArea(bins: FloatArray, color: Color, outline: Boolean = false) {
                 if (bins.isEmpty()) return
                 val path = Path().apply { moveTo(0f, size.height) }
                 val step = size.width / (bins.size - 1).coerceAtLeast(1)
@@ -50,14 +51,16 @@ fun HistogramView(
                 }
                 path.lineTo(size.width, size.height)
                 path.close()
-                drawPath(path, color)
+                // Kanal RGB digambar sebagai garis supaya hijau + biru tidak bercampur jadi cyan
+                if (outline) drawPath(path, color, style = Stroke(width = 1.5.dp.toPx()))
+                else drawPath(path, color)
             }
             val lumBins = FloatArray(rBins.size) { i ->
                 (0.2126f * rBins[i] + 0.7152f * gBins.getOrElse(i) { 0f } + 0.0722f * bBins.getOrElse(i) { 0f })
             }
-            drawArea(rBins, Color(0xFFE05252).copy(alpha = 0.46f))
-            drawArea(gBins, Color(0xFF4CC37A).copy(alpha = 0.42f))
-            drawArea(bBins, Color(0xFF4F8EF7).copy(alpha = 0.50f))
+            drawArea(rBins, Color(0xFFE05252), outline = true)
+            drawArea(gBins, Color(0xFF4CC37A), outline = true)
+            drawArea(bBins, Color(0xFF4F8EF7), outline = true)
             drawArea(lumBins, Color(0xFFE5E7EB).copy(alpha = 0.28f))
         }
 

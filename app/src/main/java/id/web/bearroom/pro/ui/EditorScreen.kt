@@ -71,6 +71,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Redo
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RotateLeft
 import androidx.compose.material.icons.outlined.RotateRight
@@ -385,6 +386,9 @@ fun EditorScreen(
                         tint = if (toolsHidden) BearColors.PrimaryCyan else BearColors.TextSecondary,
                         modifier = Modifier.size(20.dp)
                     )
+                }
+                IconButton(onClick = { confirmResetAll = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.RestartAlt, "Reset ke Awal", tint = BearColors.TextSecondary, modifier = Modifier.size(20.dp))
                 }
                 IconButton(onClick = { viewModel.undo() }, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Outlined.Undo, "Urungkan", tint = BearColors.TextSecondary, modifier = Modifier.size(20.dp))

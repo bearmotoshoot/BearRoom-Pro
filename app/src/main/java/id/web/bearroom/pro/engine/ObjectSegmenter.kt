@@ -3,6 +3,8 @@ package id.web.bearroom.pro.engine
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -33,6 +35,7 @@ class ObjectSegmenter(private val context: Context) {
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
     private var rmbgSession: OrtSession? = null
+    private val inferenceLock = Mutex()
 
     var activeBackend: String = "Segmentasi Heuristik Cerdas"
         private set
@@ -157,6 +160,23 @@ class ObjectSegmenter(private val context: Context) {
         tapY: Float = 0.5f,
         useOnline: Boolean = false,
         geminiKeys: List<IndexedApiKey> = emptyList()
+    ): Bitmap = inferenceLock.withLock {
+        try {
+            segmentLocked(source, type, tapX, tapY, useOnline, geminiKeys)
+        } finally {
+            // RMBG 1024px boros RAM: lepas setelah dipakai
+            rmbgSession?.close()
+            rmbgSession = null
+        }
+    }
+
+    private suspend fun segmentLocked(
+        source: Bitmap,
+        type: DetectedObjectType,
+        tapX: Float,
+        tapY: Float,
+        useOnline: Boolean,
+        geminiKeys: List<IndexedApiKey>
     ): Bitmap = withContext(Dispatchers.Default) {
         lastError = null
 
