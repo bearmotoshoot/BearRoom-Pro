@@ -55,7 +55,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
 
     private var hasCubeLut: Boolean = false
     private var hasMaskAtlas: Boolean = false
-    private var hasSubjectMask: Boolean = false
+    private var hasDepthMask: Boolean = false
     private var lastToneCurve: ToneCurveState? = null
 
     private var imageWidth: Int = 1
@@ -67,12 +67,18 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     private var curveLutTexId: Int = 0
     private var cubeLutTexId: Int = 0
     private var maskAtlasTexId: Int = 0
-    private var subjectMaskTexId: Int = 0
+    private var depthMaskTextureId: Int = 0
     private var fboId: Int = 0
-    private var fboTexId: Int = 0
+    private var fboColorTextureId: Int = 0
     private var fboWidth: Int = 0
     private var fboHeight: Int = 0
     private var exportFboId: Int = 0
+    private var bokehProgramId: Int = 0
+    private var bokehFboId: Int = 0
+    private var bokehTexId: Int = 0
+    private var bokehWidth: Int = 0
+    private var bokehHeight: Int = 0
+    private val bokehLoc = HashMap<String, Int>()
     private var exportTexId: Int = 0
     private var exportWidth: Int = 0
     private var exportHeight: Int = 0
@@ -251,7 +257,11 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         }
     }
 
-    fun setSubjectMaskBitmap(bitmap: Bitmap?) {
+    fun setSubjectMaskBitmap(bitmap: Bitmap?) = updateDepthMask(bitmap)
+
+    /** Mask grayscale dari ObjectSegmenter; diunggah di GL thread oleh flushUploads(). */
+    fun updateDepthMask(maskBitmap: Bitmap?) {
+        val bitmap = maskBitmap
         if (bitmap == null) {
             pendingSubjectMask = null
             clearSubjectMaskPending = true
@@ -264,19 +274,22 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
     /** Hapus semua objek GPU. Wajib dipanggil di GL thread selagi context masih aktif. */
     fun release() {
         val textures = intArrayOf(
-            sourceTexId, curveLutTexId, cubeLutTexId, maskAtlasTexId, subjectMaskTexId,
-            fboTexId, exportTexId
+            sourceTexId, curveLutTexId, cubeLutTexId, maskAtlasTexId, depthMaskTextureId,
+            fboColorTextureId, exportTexId
         )
         GLES30.glDeleteTextures(textures.size, textures, 0)
         GLES30.glDeleteFramebuffers(2, intArrayOf(fboId, exportFboId), 0)
         GLES30.glDeleteProgram(progGrade)
         GLES30.glDeleteProgram(progFinish)
-        sourceTexId = 0; curveLutTexId = 0; cubeLutTexId = 0; maskAtlasTexId = 0; subjectMaskTexId = 0
-        fboId = 0; fboTexId = 0; fboWidth = 0; fboHeight = 0
+        releaseBokehFbo()
+        GLES30.glDeleteProgram(bokehProgramId)
+        bokehProgramId = 0
+        sourceTexId = 0; curveLutTexId = 0; cubeLutTexId = 0; maskAtlasTexId = 0; depthMaskTextureId = 0
+        fboId = 0; fboColorTextureId = 0; fboWidth = 0; fboHeight = 0
         exportFboId = 0; exportTexId = 0; exportWidth = 0; exportHeight = 0
         progGrade = 0; progFinish = 0
         imageWidth = 1; imageHeight = 1
-        hasMaskAtlas = false; hasSubjectMask = false; hasCubeLut = false
+        hasMaskAtlas = false; hasDepthMask = false; hasCubeLut = false
         pendingSource.getAndSet(null)?.let { if (it.owned) it.bitmap.recycle() }
     }
 
@@ -285,12 +298,21 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         progGrade = linkProgram(Shaders.VERTEX_QUAD, Shaders.FRAGMENT_CORE_GRADE)
         progFinish = linkProgram(Shaders.VERTEX_QUAD, Shaders.FRAGMENT_FINISH)
         cacheUniformLocations()
+        bokehProgramId = linkProgram(Shaders.LENS_BLUR_VERTEX_SHADER, Shaders.LENS_BLUR_FRAGMENT_SHADER)
+        bokehLoc.clear()
+        listOf(
+            "uTexture", "uDepthMap", "uTexelSize", "uBlurRadius", "uFocalDepth", "uFocusRange",
+            "uBokehBoost", "uHasDepthMap", "uFboRect", "uCropViewBounds", "uFocusCenter",
+            "uSubjRotRad", "uSubjFlip", "uSubjPerspective", "uSubjSrcAspect", "uSubjEffSize",
+            "uSubjStraightenScale"
+        ).forEach { bokehLoc[it] = GLES30.glGetUniformLocation(bokehProgramId, it) }
+        bokehFboId = 0; bokehTexId = 0; bokehWidth = 0; bokehHeight = 0
         initQuad()
         sourceTexId = createTexture2D()
         curveLutTexId = createTexture2D()
         cubeLutTexId = createDummyTexture3D()
         maskAtlasTexId = createDummyTexture2D()
-        subjectMaskTexId = createDummyTexture2D()
+        depthMaskTextureId = createDummyTexture2D()
         lastToneCurve = null
     }
 
@@ -333,14 +355,14 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         }
 
         if (clearSubjectMaskPending) {
-            hasSubjectMask = false
+            hasDepthMask = false
             clearSubjectMaskPending = false
         }
         pendingSubjectMask?.let { sBmp ->
             if (!sBmp.isRecycled) {
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthMaskTextureId)
                 GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sBmp, 0)
-                hasSubjectMask = true
+                hasDepthMask = true
             }
             pendingSubjectMask = null
         }
@@ -358,7 +380,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         val oddTurns = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
         val effW = (if (oddTurns) imageHeight else imageWidth).coerceAtLeast(1)
         val effH = (if (oddTurns) imageWidth else imageHeight).coerceAtLeast(1)
-        ensureRenderFbo(effW, effH)
+        setupFbo(effW, effH)
 
         if (state.toneCurve != lastToneCurve) {
             uploadToneCurveLut(state)
@@ -384,6 +406,18 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1i(gMaskTex, 3)
         drawQuad()
 
+        // PASS Bokeh (hanya bila aktif), lalu finishing
+        val finishInput = if (state.lensBlurRadius > 0.1f && !showOriginal) {
+            val cr0 = state.crop
+            val cropOn = applyCropPreview && (cr0.left > 0.001f || cr0.top > 0.001f || cr0.right < 0.999f || cr0.bottom < 0.999f)
+            val view = if (cropOn) floatArrayOf(cr0.left, cr0.top, (cr0.right - cr0.left).coerceAtLeast(0.01f), (cr0.bottom - cr0.top).coerceAtLeast(0.01f))
+            else floatArrayOf(0f, 0f, 1f, 1f)
+            renderBokeh(state, floatArrayOf(0f, 0f, 1f, 1f), view, effW)
+        } else {
+            releaseBokehFbo()
+            fboColorTextureId
+        }
+
         // PASS 2: Detail, Clarity, Dehaze, Lens Blur, Vignette, Grain & Dithering to Screen
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -403,17 +437,17 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         val fitX = min(1f, imgAspect / viewAspect)
         val fitY = min(1f, viewAspect / imgAspect)
 
-        // fboTexId disimpan bottom-up (v=0 bawah, v=1 atas), sedangkan crop top/bottom top-down
+        // fboColorTextureId disimpan bottom-up (v=0 bawah, v=1 atas), sedangkan crop top/bottom top-down
         val finishTileRect = if (hasCropRect) floatArrayOf(cl, 1f - cb, cr, 1f - ct) else floatArrayOf(0f, 0f, 1f, 1f)
         val cropViewBounds = floatArrayOf(cl, ct, (cr - cl).coerceAtLeast(0.01f), (cb - ct).coerceAtLeast(0.01f))
 
         GLES30.glUseProgram(progFinish)
         bindFinishUniforms(state, fitX * zoom, fitY * zoom, panX, panY, finishTileRect, cropViewBounds)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, finishInput)
         GLES30.glUniform1i(fTexture, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthMaskTextureId)
         GLES30.glUniform1i(fSubjectMaskTex, 1)
         drawScreenQuad()
     }
@@ -425,7 +459,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         cropViewBounds: FloatArray = floatArrayOf(0f, 0f, 1f, 1f)
     ): IntArray {
         val outBuf = ByteBuffer.allocateDirect(tileWidth * tileHeight * 4).order(ByteOrder.nativeOrder())
-        ensureRenderFbo(tileWidth, tileHeight)
+        setupFbo(tileWidth, tileHeight)
         if (state.toneCurve != lastToneCurve) {
             uploadToneCurveLut(state)
             lastToneCurve = state.toneCurve
@@ -452,6 +486,11 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1i(gMaskTex, 3)
         drawQuad()
 
+        // imageWidth di sini sudah berorientasi benar (rotasi diterapkan sebelum ekspor)
+        val finishInput = if (state.lensBlurRadius > 0.1f) {
+            renderBokeh(state, floatArrayOf(tileU0, tileV0, tileU1, tileV1), cropViewBounds, imageWidth)
+        } else fboColorTextureId
+
         ensureExportFbo(tileWidth, tileHeight)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, exportFboId)
         GLES30.glViewport(0, 0, tileWidth, tileHeight)
@@ -459,10 +498,10 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         val rect = floatArrayOf(tileU0, tileV0, tileU1, tileV1)
         bindFinishUniforms(state, 1f, 1f, 0f, 0f, tileRect = rect, cropViewBounds = cropViewBounds, fboRect = rect)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, finishInput)
         GLES30.glUniform1i(fTexture, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subjectMaskTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthMaskTextureId)
         GLES30.glUniform1i(fSubjectMaskTex, 1)
         drawQuad()
 
@@ -780,7 +819,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform2f(fTexelSize, rectW / fboWidth.coerceAtLeast(1), rectH / fboHeight.coerceAtLeast(1))
         GLES30.glUniform4f(fFboRect, fboRect[0], fboRect[1], rectW, rectH)
         GLES30.glUniform1i(fShowOriginal, if (showOriginal) 1 else 0)
-        GLES30.glUniform1i(fHasSubjectMask, if (hasSubjectMask) 1 else 0)
+        GLES30.glUniform1i(fHasSubjectMask, if (hasDepthMask) 1 else 0)
 
         val srcAspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
         val oddTurns = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
@@ -814,7 +853,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1f(fNoiseLuma, state.noiseLuminance / 100f)
         GLES30.glUniform1f(fNoiseColor, state.noiseColor / 100f)
 
-        val blurMode = when (state.lensBlur.mode) {
+        // Bokeh Pro menggantikan blur lama supaya tidak menumpuk
+        val blurMode = if (state.lensBlurRadius > 0.1f) 0 else when (state.lensBlur.mode) {
             LensBlurMode.OFF -> 0
             LensBlurMode.RADIAL -> 1
             LensBlurMode.TILT_SHIFT -> 2
@@ -902,11 +942,11 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         return out
     }
 
-    private fun ensureRenderFbo(width: Int, height: Int) {
+    private fun setupFbo(width: Int, height: Int) {
         if (fboId != 0 && fboWidth == width && fboHeight == height) return
         if (fboId != 0) {
             GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
-            GLES30.glDeleteTextures(1, intArrayOf(fboTexId), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(fboColorTextureId), 0)
         }
         fboWidth = width
         fboHeight = height
@@ -916,9 +956,9 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glGenFramebuffers(1, fbos, 0)
         GLES30.glGenTextures(1, texs, 0)
         fboId = fbos[0]
-        fboTexId = texs[0]
+        fboColorTextureId = texs[0]
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboColorTextureId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
@@ -931,7 +971,7 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
         GLES30.glFramebufferTexture2D(
             GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D, fboTexId, 0
+            GLES30.GL_TEXTURE_2D, fboColorTextureId, 0
         )
 
         if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
@@ -941,10 +981,82 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
             )
             GLES30.glFramebufferTexture2D(
                 GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-                GLES30.GL_TEXTURE_2D, fboTexId, 0
+                GLES30.GL_TEXTURE_2D, fboColorTextureId, 0
             )
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun releaseBokehFbo() {
+        if (bokehFboId == 0) return
+        GLES30.glDeleteFramebuffers(1, intArrayOf(bokehFboId), 0)
+        GLES30.glDeleteTextures(1, intArrayOf(bokehTexId), 0)
+        bokehFboId = 0; bokehTexId = 0; bokehWidth = 0; bokehHeight = 0
+    }
+
+    private fun setupBokehFbo(width: Int, height: Int) {
+        if (bokehFboId != 0 && bokehWidth == width && bokehHeight == height) return
+        releaseBokehFbo()
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        bokehTexId = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bokehTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        bokehFboId = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bokehFboId)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, bokehTexId, 0)
+        bokehWidth = width
+        bokehHeight = height
+    }
+
+    /** Membaca FBO warna, menulis hasil bokeh, dan mengembalikan teksturnya. */
+    private fun renderBokeh(state: EditState, rect: FloatArray, view: FloatArray, fullWidth: Int): Int {
+        fun u(name: String) = bokehLoc[name] ?: -1
+        setupBokehFbo(fboWidth, fboHeight)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bokehFboId)
+        GLES30.glViewport(0, 0, fboWidth, fboHeight)
+        GLES30.glUseProgram(bokehProgramId)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, depthMaskTextureId)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboColorTextureId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glUniform1i(u("uTexture"), 0)
+        GLES30.glUniform1i(u("uDepthMap"), 1)
+
+        val srcAspect = imageWidth.toFloat() / imageHeight.coerceAtLeast(1)
+        val odd = ((state.crop.quarterTurns % 2) + 2) % 2 == 1
+        val effAspect = if (odd) (1f / srcAspect).coerceIn(0.2f, 5f) else srcAspect
+        val straighten = if (state.crop.useQuadTransform) 1f else computeAutoStraightenScale(state.crop.rotationDeg, effAspect)
+        val degrees = state.crop.quarterTurns * 90.0 + state.crop.rotationDeg
+
+        GLES30.glUniform2f(u("uTexelSize"), 1f / fboWidth, 1f / fboHeight)
+        GLES30.glUniform1f(u("uBlurRadius"), state.lensBlurRadius * fullWidth / 1080f)
+        GLES30.glUniform1f(u("uFocalDepth"), state.lensFocalDepth)
+        GLES30.glUniform1f(u("uFocusRange"), state.lensFocusRange)
+        GLES30.glUniform1f(u("uBokehBoost"), state.lensBokehBoost)
+        GLES30.glUniform1i(u("uHasDepthMap"), if (hasDepthMask) 1 else 0)
+        GLES30.glUniform4f(u("uFboRect"), rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1])
+        GLES30.glUniform4f(u("uCropViewBounds"), view[0], view[1], view[2], view[3])
+        GLES30.glUniform2f(u("uFocusCenter"), state.lensBlur.focusX, state.lensBlur.focusY)
+        GLES30.glUniform1f(u("uSubjRotRad"), Math.toRadians(degrees).toFloat())
+        GLES30.glUniform2f(u("uSubjFlip"), if (state.crop.flipHorizontal) -1f else 1f, if (state.crop.flipVertical) -1f else 1f)
+        GLES30.glUniform2f(u("uSubjPerspective"), state.crop.perspectiveVertical / 100f, state.crop.perspectiveHorizontal / 100f)
+        GLES30.glUniform1f(u("uSubjSrcAspect"), srcAspect)
+        GLES30.glUniform2f(u("uSubjEffSize"), if (odd) 1f else srcAspect, if (odd) srcAspect else 1f)
+        GLES30.glUniform1f(u("uSubjStraightenScale"), straighten)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboColorTextureId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        return bokehTexId
     }
 
     private fun ensureExportFbo(width: Int, height: Int) {

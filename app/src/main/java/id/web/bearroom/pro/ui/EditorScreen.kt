@@ -2535,6 +2535,50 @@ fun EditorScreen(
                                 )
                             }
                             LrDivider()
+                            LrSectionLabel("Bokeh Pro (radius > 0 menggantikan blur di atas)")
+                            Text(
+                                "Deteksi Subjek untuk Bokeh",
+                                color = BearColors.PrimaryCyan,
+                                fontSize = 11.sp,
+                                modifier = Modifier.clickable { viewModel.computeLensBlurSubjectMask() }.padding(vertical = 6.dp)
+                            )
+                            PrecisionSlider(
+                                "Radius Bokeh",
+                                edit.lensBlurRadius,
+                                0f..30f,
+                                { v -> viewModel.updateEdit { it.copy(lensBlurRadius = v) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Radius Bokeh") },
+                                defaultValue = 0f
+                            )
+                            PrecisionSlider(
+                                "Kedalaman Fokus",
+                                edit.lensFocalDepth * 100f,
+                                0f..100f,
+                                { v -> viewModel.updateEdit { it.copy(lensFocalDepth = v / 100f) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Kedalaman Fokus") },
+                                defaultValue = 100f
+                            )
+                            PrecisionSlider(
+                                "Rentang Tajam",
+                                edit.lensFocusRange * 100f,
+                                5f..50f,
+                                { v -> viewModel.updateEdit { it.copy(lensFocusRange = v / 100f) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Rentang Tajam") },
+                                defaultValue = 20f
+                            )
+                            PrecisionSlider(
+                                "Kilau Bokeh",
+                                edit.lensBokehBoost * 100f,
+                                0f..200f,
+                                { v -> viewModel.updateEdit { it.copy(lensBokehBoost = v / 100f) } },
+                                onValueChangeStart = startHistory,
+                                onValueChangeFinished = { commitHistory("Ubah Kilau Bokeh") },
+                                defaultValue = 80f
+                            )
+                            LrDivider()
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,

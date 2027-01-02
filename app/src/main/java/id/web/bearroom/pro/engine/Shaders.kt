@@ -642,7 +642,7 @@ void main() {
         outColor += high * (uSharpenAmt * 0.85 * detailGain * maskW);
     }
 
-    // 28-Tap Golden-Angle Fibonacci Disc Bokeh Lens Blur
+    // 48-Tap Golden-Angle Bokeh dengan penolakan halo subjek
     float blurF = evalBlurFactor(pos);
     if (blurF > 0.01) {
         vec3 acc = vec3(0.0);
@@ -650,9 +650,9 @@ void main() {
         float spread = blurF * 34.0;
         vec2 edgeDir = normalize(pos - 0.5 + vec2(1e-4));
         float swirlFactor = length(pos - 0.5) * 1.2;
-        for (int i = 0; i < 28; i++) {
+        for (int i = 0; i < 48; i++) {
             float fi = float(i) + 0.5;
-            float r = sqrt(fi / 28.0);
+            float r = sqrt(fi / 48.0);
             float angle = fi * 2.39996323; // Golden angle ~137.5 deg
             if (uBokehShape == 1) {
                 // Pentagonal / 5-blade aperture modulation
@@ -670,10 +670,13 @@ void main() {
             vec3 tap = sampleImage(clamp(vRawUv + offset, 0.0, 1.0));
             float tapLuma = dot(tap, LUMA);
             float bokehW = 1.0 + pow(max(tapLuma - 0.52, 0.0), 2.0) * (uBokehBoost * 14.0);
+            // Sampel dari area tajam (subjek) hampir diabaikan agar tidak bocor jadi halo di latar
+            float tapBlur = evalBlurFactor(pos + offset);
+            bokehW *= clamp(tapBlur / blurF, 0.02, 1.0);
             acc += tap * bokehW;
             wSum += bokehW;
         }
-        outColor = mix(outColor, acc / max(wSum, 1.0), clamp(blurF * 1.2, 0.0, 1.0));
+        outColor = mix(outColor, acc / max(wSum, 0.0001), clamp(blurF * 1.2, 0.0, 1.0));
     }
 
     if (uVisualizeDepth == 1 && uBlurMode != 0) {
@@ -707,6 +710,92 @@ void main() {
     // Anti-banding triangular dither (16-bit GL_RGBA16F -> 8-bit display/export)
     float dither = (hash12(gl_FragCoord.xy) + hash12(gl_FragCoord.xy + 11.7) - 1.0) / 255.0;
     fragColor = vec4(clamp(outColor + dither, 0.0, 1.0), 1.0);
+}
+"""
+
+    const val LENS_BLUR_VERTEX_SHADER = """#version 300 es
+out vec2 vUv;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+    const val LENS_BLUR_FRAGMENT_SHADER = """#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uTexture;
+uniform sampler2D uDepthMap;
+uniform vec2 uTexelSize;
+uniform float uBlurRadius;   // px pada tekstur ini (sudah diskalakan)
+uniform float uFocalDepth;
+uniform float uFocusRange;
+uniform float uBokehBoost;
+uniform int uHasDepthMap;
+
+// Pemetaan potongan dan transformasi crop/rotasi ke koordinat mask
+uniform vec4 uFboRect;
+uniform vec4 uCropViewBounds;
+uniform vec2 uFocusCenter;
+uniform float uSubjRotRad;
+uniform vec2 uSubjFlip;
+uniform vec2 uSubjPerspective;
+uniform float uSubjSrcAspect;
+uniform vec2 uSubjEffSize;
+uniform float uSubjStraightenScale;
+
+const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);
+
+float depthAt(vec2 uv) {
+    vec2 raw = uFboRect.xy + uv * uFboRect.zw;
+    vec2 full = vec2(raw.x, 1.0 - (raw.y + 1.0 - 2.0 * uFboRect.y - uFboRect.w));
+    if (uHasDepthMap == 0) {
+        vec2 view = (full - uCropViewBounds.xy) / max(uCropViewBounds.zw, vec2(0.01));
+        return 1.0 - smoothstep(0.1, 0.7, distance(view, uFocusCenter));
+    }
+    vec2 c = (full - 0.5) * uSubjFlip;
+    c /= max(1.0 + c.y * uSubjPerspective.x * 0.45 + c.x * uSubjPerspective.y * 0.45, 0.25);
+    vec2 q = c * max(uSubjEffSize, vec2(0.001));
+    float cs = cos(uSubjRotRad);
+    float sn = sin(uSubjRotRad);
+    vec2 m = vec2(q.x * cs + q.y * sn, -q.x * sn + q.y * cs) * clamp(uSubjStraightenScale, 0.2, 1.0);
+    m = vec2(m.x / max(uSubjSrcAspect, 0.001), m.y) + 0.5;
+    return texture(uDepthMap, clamp(m, 0.0, 1.0)).r;
+}
+
+float cocAt(vec2 uv) {
+    return smoothstep(uFocusRange, uFocusRange + 0.25, abs(depthAt(uv) - uFocalDepth));
+}
+
+void main() {
+    vec4 center = textureLod(uTexture, vUv, 0.0);
+    float coc = cocAt(vUv);
+    float radius = coc * uBlurRadius;
+    if (radius < 0.5) {
+        fragColor = center;
+        return;
+    }
+    // Mipmap menutup celah antar sampel saat radius besar (ekspor resolusi penuh)
+    float lod = clamp(log2(radius / 6.32) - 0.5, 0.0, 4.0);
+    vec3 acc = vec3(0.0);
+    float wSum = 0.0;
+    for (int i = 0; i < 40; i++) {
+        float fi = float(i) + 0.5;
+        float a = fi * 2.39996323;
+        vec2 uv = clamp(vUv + vec2(cos(a), sin(a)) * sqrt(fi / 40.0) * radius * uTexelSize, 0.0, 1.0);
+        vec3 tap = textureLod(uTexture, uv, lod).rgb;
+        // Anti-bleeding: sampel dari area tajam hampir diabaikan
+        float w = clamp(cocAt(uv) / coc, 0.02, 1.0);
+        float hi = max(dot(tap, LUM) - 0.55, 0.0);
+        w *= 1.0 + hi * hi * uBokehBoost * 14.0;
+        acc += tap * w;
+        wSum += w;
+    }
+    vec3 blurred = acc / max(wSum, 0.0001);
+    fragColor = vec4(mix(center.rgb, blurred, smoothstep(0.5, 2.0, radius)), center.a);
 }
 """
 }

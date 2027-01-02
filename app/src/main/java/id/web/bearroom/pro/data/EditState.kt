@@ -304,7 +304,13 @@ data class EditState(
     val lensBlur: LensBlurState = LensBlurState(),
     val crop: CropState = CropState(),
     val textLayers: List<TextLayer> = emptyList(),
-    val inpaintVersion: Int = 0
+    val inpaintVersion: Int = 0,
+
+    // Bokeh Pro (pass terpisah). Radius dalam px pada lebar acuan 1080.
+    val lensBlurRadius: Float = 0f,     // 0..30
+    val lensFocalDepth: Float = 1.0f,   // 0..1 (1 = subjek/dekat)
+    val lensFocusRange: Float = 0.2f,   // 0.05..0.5
+    val lensBokehBoost: Float = 0.8f    // 0..2
 ) {
     fun hasEdits(): Boolean = this != EditState()
 }

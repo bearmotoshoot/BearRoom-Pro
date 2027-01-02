@@ -360,8 +360,12 @@ object BatchExportManager {
         renderer.flushUploads()
         if (input !== source) input.recycle()
 
-        val cols = ceil(w.toFloat() / TILE_SIZE).toInt()
-        val rows = ceil(h.toFloat() / TILE_SIZE).toInt()
+        // Bokeh besar butuh tumpang tindih lebih lebar; kelipatan 32 agar mipmap antar potongan sejajar
+        val bokehPx = ceil(state.lensBlurRadius * w / 1080f).toInt()
+        val overlap = (OVERLAP_PX + bokehPx + 31) / 32 * 32
+        val core = (TILE_SIZE - 2 * bokehPx).coerceAtLeast(1024) / 32 * 32
+        val cols = ceil(w.toFloat() / core).toInt()
+        val rows = ceil(h.toFloat() / core).toInt()
 
         val cCrop = state.crop
         val hasCrop = cCrop.left > 0.001f || cCrop.top > 0.001f || cCrop.right < 0.999f || cCrop.bottom < 0.999f
@@ -372,15 +376,15 @@ object BatchExportManager {
 
         for (r in 0 until rows) {
             for (c in 0 until cols) {
-                val coreX0 = c * TILE_SIZE
-                val coreY0 = r * TILE_SIZE
-                val coreW = min(TILE_SIZE, w - coreX0)
-                val coreH = min(TILE_SIZE, h - coreY0)
+                val coreX0 = c * core
+                val coreY0 = r * core
+                val coreW = min(core, w - coreX0)
+                val coreH = min(core, h - coreY0)
 
-                val padX0 = (coreX0 - OVERLAP_PX).coerceAtLeast(0)
-                val padY0 = (coreY0 - OVERLAP_PX).coerceAtLeast(0)
-                val padX1 = min(w, coreX0 + coreW + OVERLAP_PX)
-                val padY1 = min(h, coreY0 + coreH + OVERLAP_PX)
+                val padX0 = (coreX0 - overlap).coerceAtLeast(0)
+                val padY0 = (coreY0 - overlap).coerceAtLeast(0)
+                val padX1 = min(w, coreX0 + coreW + overlap)
+                val padY1 = min(h, coreY0 + coreH + overlap)
                 val padW = padX1 - padX0
                 val padH = padY1 - padY0
 

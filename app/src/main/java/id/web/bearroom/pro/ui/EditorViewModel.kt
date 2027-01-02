@@ -1758,7 +1758,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         EditorTab.EFFECTS -> e.texture != 0f || e.clarity != 0f || e.dehaze != 0f || e.vignetteAmount != 0f || e.grainAmount != 0f || e.lensDistortion != 0f
         EditorTab.DETAIL -> e.sharpenAmount != 0f || e.noiseLuminance != 0f || e.noiseColor != 0f
         EditorTab.MASKING -> e.masks.isNotEmpty()
-        EditorTab.LENS_BLUR -> e.lensBlur.mode != id.web.bearroom.pro.data.LensBlurMode.OFF && e.lensBlur.amount > 0f
+        EditorTab.LENS_BLUR -> (e.lensBlur.mode != id.web.bearroom.pro.data.LensBlurMode.OFF && e.lensBlur.amount > 0f) || e.lensBlurRadius > 0f
         EditorTab.HEAL -> eraseUndoStack.isNotEmpty()
         EditorTab.TEXT -> e.textLayers.isNotEmpty()
         EditorTab.PRESETS -> _uiState.value.selectedPresetId != null || _uiState.value.activeLutName != null
@@ -1774,7 +1774,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 EditorTab.EFFECTS -> e.copy(texture = 0f, clarity = 0f, dehaze = 0f, vignetteAmount = 0f, grainAmount = 0f, lensDistortion = 0f)
                 EditorTab.DETAIL -> e.copy(sharpenAmount = 0f, sharpenRadius = 1f, sharpenDetail = 25f, sharpenMasking = 0f, noiseLuminance = 0f, noiseColor = 0f)
                 EditorTab.MASKING -> e.copy(masks = emptyList())
-                EditorTab.LENS_BLUR -> e.copy(lensBlur = id.web.bearroom.pro.data.LensBlurState())
+                EditorTab.LENS_BLUR -> e.copy(lensBlur = id.web.bearroom.pro.data.LensBlurState(), lensBlurRadius = 0f, lensFocalDepth = 1f, lensFocusRange = 0.2f, lensBokehBoost = 0.8f)
                 EditorTab.HEAL -> e
                 EditorTab.TEXT -> e.copy(textLayers = emptyList())
                 EditorTab.PRESETS -> EditState(crop = e.crop)
