@@ -32,6 +32,7 @@
 │           │                   │   ├── BatchExportManager.kt
 │           │                   │   ├── BatchExportService.kt
 │           │                   │   ├── CloudAiClient.kt
+│           │                   │   ├── CrashLog.kt
 │           │                   │   ├── CrashRecoveryHandler.kt
 │           │                   │   ├── CubeLutParser.kt
 │           │                   │   ├── CullingAnalyzer.kt
