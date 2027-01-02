@@ -50,6 +50,11 @@ import id.web.bearroom.pro.data.ColorSpaceOption
 import id.web.bearroom.pro.engine.CloudAiClient
 import id.web.bearroom.pro.engine.CloudAiDiagnostics
 import id.web.bearroom.pro.engine.LamaModel
+import id.web.bearroom.pro.engine.CrashLog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import id.web.bearroom.pro.ui.theme.BearColors
 import java.util.Locale
 
@@ -106,6 +111,7 @@ fun SettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OfflineEraserPicker()
+                CrashReportButton()
 
                 // Mode Pemrosesan AI (Offline vs Online Cloud AI)
                 Column(
@@ -505,5 +511,17 @@ private fun OfflineEraserPicker() {
             }
         }
         LamaModel.error?.let { Text(it, color = BearColors.TextSecondary, fontSize = 11.sp) }
+    }
+}
+
+@Composable
+private fun CrashReportButton() {
+    val context = LocalContext.current
+    TextButton(onClick = {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Laporan crash", CrashLog.report(context)))
+        Toast.makeText(context, "Laporan crash disalin", Toast.LENGTH_SHORT).show()
+    }) {
+        Text("Salin Laporan Crash", fontSize = 11.sp)
     }
 }

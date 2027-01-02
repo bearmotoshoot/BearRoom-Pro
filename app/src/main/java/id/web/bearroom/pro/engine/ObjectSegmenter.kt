@@ -179,13 +179,17 @@ class ObjectSegmenter(private val context: Context) {
         geminiKeys: List<IndexedApiKey>
     ): Bitmap = withContext(Dispatchers.Default) {
         lastError = null
+        CrashLog.step("Segmentasi ${type.name}, online=$useOnline")
 
         // Gunakan BRIA RMBG-1.4 (1024x1024) secara prioritas untuk Subjek Utama & Latar Belakang (termasuk Blur Lensa)
         if (!useOnline && (type == DetectedObjectType.FULL_SUBJECT || type == DetectedObjectType.BACKGROUND)) {
+            CrashLog.step("RMBG: memuat model")
             if (initializeRmbg()) {
+                CrashLog.step("RMBG: inferensi ${source.width}x${source.height}")
                 val rmbgMask = runCatching {
                     runRmbgInference(source, invert = (type == DetectedObjectType.BACKGROUND))
                 }.getOrNull()
+                CrashLog.step("RMBG: selesai, berhasil=${rmbgMask != null}")
                 if (rmbgMask != null) {
                     activeBackend = "RMBG-1.4 Studio AI Offline"
                     return@withContext rmbgMask

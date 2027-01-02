@@ -17,6 +17,7 @@ class CrashRecoveryHandler private constructor(
 ) : Thread.UncaughtExceptionHandler {
 
     override fun uncaughtException(thread: Thread, throwable: Throwable) {
+        CrashLog.error(throwable)
         try {
             onBeforeCrash?.invoke()
             val logFile = File(appContext.filesDir, "last_crash_recovery.txt")

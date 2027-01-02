@@ -12,6 +12,7 @@ import id.web.bearroom.pro.engine.CrashRecoveryHandler
 class BearRoomApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
+        id.web.bearroom.pro.engine.CrashLog.init(this)
         CrashRecoveryHandler.install(this)
     }
 

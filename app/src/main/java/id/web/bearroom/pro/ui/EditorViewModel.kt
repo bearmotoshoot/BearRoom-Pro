@@ -1085,6 +1085,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTab(tab: EditorTab) {
+        id.web.bearroom.pro.engine.CrashLog.step("Buka tab ${tab.name}")
         _uiState.update { it.copy(activeTab = tab, tapSelectActive = false, curvePickMode = false, wbPickMode = false, targetColorPickMode = false) }
     }
 
