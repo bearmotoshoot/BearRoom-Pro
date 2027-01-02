@@ -388,7 +388,13 @@ data class SyncSelection(
             result = result.copy(masks = source.masks)
         }
         if (lensBlur) {
-            result = result.copy(lensBlur = source.lensBlur)
+            result = result.copy(
+                lensBlur = source.lensBlur,
+                lensBlurRadius = source.lensBlurRadius,
+                lensFocalDepth = source.lensFocalDepth,
+                lensFocusRange = source.lensFocusRange,
+                lensBokehBoost = source.lensBokehBoost
+            )
         }
         if (opticsAndCrop) {
             result = result.copy(

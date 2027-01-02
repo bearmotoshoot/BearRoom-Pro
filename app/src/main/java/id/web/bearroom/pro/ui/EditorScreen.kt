@@ -211,7 +211,6 @@ fun EditorScreen(
     }
     var cropLastTapMs by remember { mutableStateOf(0L) }
     var cropLastTapPos by remember { mutableStateOf(Offset.Unspecified) }
-    var lastBlurMode by remember { mutableStateOf(LensBlurMode.AUTO_SUBJECT) }
     var toolsHidden by remember { mutableStateOf(false) }
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
     val activeBrushPoints = remember { mutableStateListOf<Offset>() }
@@ -1415,59 +1414,28 @@ fun EditorScreen(
                 }
             }
 
-            // Overlay Interaktif Fokus Blur Lensa (ketuk/geser titik fokus di kanvas akurat pada area foto)
-            if (state.activeTab == EditorTab.LENS_BLUR && state.activeEdit.lensBlur.mode != LensBlurMode.OFF && !showOriginal) Isolate {
+            // Titik fokus radial (hanya saat tidak memakai mask subjek)
+            if (state.activeTab == EditorTab.LENS_BLUR && state.activeEdit.lensBlurRadius > 0f && state.subjectMaskBitmap == null && !showOriginal) Isolate {
                 val lb = state.activeEdit.lensBlur
+                fun focusAt(x: Float, y: Float) {
+                    val nx = curPhotoRect.toNormX(x).coerceIn(0.05f, 0.95f)
+                    val ny = curPhotoRect.toNormY(y).coerceIn(0.05f, 0.95f)
+                    viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusX = nx, focusY = ny)) }
+                }
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(lb.mode) {
-                            detectTapGestures { offset ->
-                                val rect = curPhotoRect
-                                val nx = rect.toNormX(offset.x).coerceIn(0.05f, 0.95f)
-                                val ny = rect.toNormY(offset.y).coerceIn(0.05f, 0.95f)
-                                viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusX = nx, focusY = ny)) }
-                            }
-                        }
-                        .pointerInput(lb.mode) {
+                        .pointerInput(Unit) { detectTapGestures { focusAt(it.x, it.y) } }
+                        .pointerInput(Unit) {
                             detectDragGestures { change, _ ->
                                 change.consume()
-                                val rect = curPhotoRect
-                                val nx = rect.toNormX(change.position.x).coerceIn(0.05f, 0.95f)
-                                val ny = rect.toNormY(change.position.y).coerceIn(0.05f, 0.95f)
-                                viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusX = nx, focusY = ny)) }
+                                focusAt(change.position.x, change.position.y)
                             }
                         }
                 ) {
-                    val fx = photoRect.toScreenX(lb.focusX)
-                    val fy = photoRect.toScreenY(lb.focusY)
-                    when (lb.mode) {
-                        LensBlurMode.RADIAL -> {
-                            val rx = lb.focusRadiusX * photoRect.width
-                            val ry = lb.focusRadiusY * photoRect.height
-                            drawOval(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(fx - rx, fy - ry), Size(rx * 2f, ry * 2f), style = Stroke(2f))
-                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = Offset(fx, fy))
-                        }
-                        LensBlurMode.TILT_SHIFT -> {
-                            val rad = Math.toRadians(lb.tiltAngleDeg.toDouble())
-                            val cosA = kotlin.math.cos(rad).toFloat()
-                            val sinA = kotlin.math.sin(rad).toFloat()
-                            val halfBand = lb.focusRadiusY * photoRect.height
-                            val span = maxOf(photoRect.width, photoRect.height)
-                            val dx = cosA * span
-                            val dy = sinA * span
-                            val nx = -sinA * halfBand
-                            val ny = cosA * halfBand
-                            drawLine(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(fx + nx - dx, fy + ny - dy), Offset(fx + nx + dx, fy + ny + dy), strokeWidth = 2f)
-                            drawLine(BearColors.PrimaryCyan.copy(alpha = 0.85f), Offset(fx - nx - dx, fy - ny - dy), Offset(fx - nx + dx, fy - ny + dy), strokeWidth = 2f)
-                            drawCircle(BearColors.PrimaryCyan, radius = 8f, center = Offset(fx, fy))
-                        }
-                        LensBlurMode.AUTO_SUBJECT -> {
-                            drawCircle(BearColors.PrimaryCyan.copy(alpha = 0.7f), radius = 14f, center = Offset(fx, fy), style = Stroke(2f))
-                            drawCircle(BearColors.PrimaryCyan, radius = 4f, center = Offset(fx, fy))
-                        }
-                        LensBlurMode.OFF -> Unit
-                    }
+                    val center = Offset(photoRect.toScreenX(lb.focusX), photoRect.toScreenY(lb.focusY))
+                    drawCircle(BearColors.PrimaryCyan.copy(alpha = 0.7f), radius = 14f, center = center, style = Stroke(2f))
+                    drawCircle(BearColors.PrimaryCyan, radius = 4f, center = center)
                 }
             }
 
@@ -2338,264 +2306,65 @@ fun EditorScreen(
                         }
                     }
                     EditorTab.LENS_BLUR -> Isolate {
-                        val isEnabled = edit.lensBlur.mode != LensBlurMode.OFF
-                        val isOnlineAi = state.aiConfig.mode == AiEngineMode.ONLINE
-                        val lrSwitchColors = SwitchDefaults.colors(
-                            checkedThumbColor = BearColors.Background,
-                            checkedTrackColor = BearColors.PrimaryCyan,
-                            uncheckedThumbColor = BearColors.TextSecondary,
-                            uncheckedTrackColor = BearColors.SurfaceElevated,
-                            uncheckedBorderColor = BearColors.Border
+                        PrecisionSlider(
+                            "Radius Bokeh",
+                            edit.lensBlurRadius,
+                            0f..30f,
+                            { v -> viewModel.updateEdit { it.copy(lensBlurRadius = v) } },
+                            onValueChangeStart = startHistory,
+                            onValueChangeFinished = { commitHistory("Ubah Radius Bokeh") },
+                            defaultValue = 0f
                         )
+                        PrecisionSlider(
+                            "Kedalaman Fokus",
+                            edit.lensFocalDepth * 100f,
+                            0f..100f,
+                            { v -> viewModel.updateEdit { it.copy(lensFocalDepth = v / 100f) } },
+                            onValueChangeStart = startHistory,
+                            onValueChangeFinished = { commitHistory("Ubah Kedalaman Fokus") },
+                            defaultValue = 100f
+                        )
+                        PrecisionSlider(
+                            "Rentang Tajam",
+                            edit.lensFocusRange * 100f,
+                            5f..50f,
+                            { v -> viewModel.updateEdit { it.copy(lensFocusRange = v / 100f) } },
+                            onValueChangeStart = startHistory,
+                            onValueChangeFinished = { commitHistory("Ubah Rentang Tajam") },
+                            defaultValue = 20f
+                        )
+                        PrecisionSlider(
+                            "Kilau Bokeh",
+                            edit.lensBokehBoost * 100f,
+                            0f..200f,
+                            { v -> viewModel.updateEdit { it.copy(lensBokehBoost = v / 100f) } },
+                            onValueChangeStart = startHistory,
+                            onValueChangeFinished = { commitHistory("Ubah Kilau Bokeh") },
+                            defaultValue = 80f
+                        )
+                        LrDivider()
+                        LrSectionLabel(if (state.subjectMaskBitmap == null) "Fokus radial: ketuk foto" else "Fokus subjek")
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Column {
-                                Text("Terapkan Blur Lensa", color = BearColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                Text(
-                                    text = if (isEnabled) "Ketuk atau geser titik fokus di foto" else "Aktifkan untuk efek bokeh & kedalaman",
-                                    color = BearColors.TextSecondary,
-                                    fontSize = 10.sp
+                            listOf(
+                                DetectedObjectType.FULL_SUBJECT to "Subjek",
+                                DetectedObjectType.PERSON to "Orang",
+                                DetectedObjectType.SKY to "Langit",
+                                DetectedObjectType.BACKGROUND to "Latar"
+                            ).forEach { (type, label) ->
+                                FilterChip(
+                                    selected = state.subjectMaskBitmap != null && edit.lensBlur.subjectType == type,
+                                    onClick = { viewModel.setLensBlurSubjectType(type) },
+                                    label = { Text(label, fontSize = 11.sp) }
                                 )
                             }
-                            Switch(
-                                checked = isEnabled,
-                                onCheckedChange = { enabled ->
-                                    if (enabled) {
-                                        viewModel.setLensBlurMode(lastBlurMode)
-                                    } else {
-                                        if (edit.lensBlur.mode != LensBlurMode.OFF) lastBlurMode = edit.lensBlur.mode
-                                        viewModel.setLensBlurMode(LensBlurMode.OFF)
-                                    }
-                                },
-                                colors = lrSwitchColors
+                            FilterChip(
+                                selected = state.subjectMaskBitmap == null,
+                                onClick = { viewModel.clearLensBlurSubjectMask() },
+                                label = { Text("Radial", fontSize = 11.sp) }
                             )
-                        }
-                        if (isEnabled) {
-                            val activeModes = listOf(
-                                LensBlurMode.AUTO_SUBJECT to "Subjek",
-                                LensBlurMode.RADIAL to "Radial",
-                                LensBlurMode.TILT_SHIFT to "Tilt-Shift"
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                LrSubTabRow(
-                                    tabs = activeModes.map { it.second },
-                                    selectedIndex = activeModes.indexOfFirst { it.first == edit.lensBlur.mode }.coerceAtLeast(0),
-                                    onSelect = { idx ->
-                                        lastBlurMode = activeModes[idx].first
-                                        viewModel.setLensBlurMode(activeModes[idx].first)
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = if (isOnlineAi) "Online Gemini" else "Offline YOLO",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isOnlineAi) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isOnlineAi) BearColors.CyanGlow else BearColors.SurfaceElevated)
-                                        .border(0.8.dp, if (isOnlineAi) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            viewModel.setAiMode(if (isOnlineAi) AiEngineMode.OFFLINE else AiEngineMode.ONLINE)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp)
-                                )
-                            }
-                            if (edit.lensBlur.mode == LensBlurMode.AUTO_SUBJECT) {
-                                // Pemilihan Objek AI diletakkan di ATAS agar cepat dijangkau ala Lightroom
-                                LrDivider()
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    LrSectionLabel("Pemilihan Objek AI (${state.segmentBackend})")
-                                    Text(
-                                        text = "Perbarui AI",
-                                        color = BearColors.Background,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(BearColors.PrimaryCyan)
-                                            .clickable { viewModel.computeLensBlurSubjectMask() }
-                                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf(
-                                        DetectedObjectType.FULL_SUBJECT to "Subjek",
-                                        DetectedObjectType.PERSON to "Orang",
-                                        DetectedObjectType.SKY to "Langit",
-                                        DetectedObjectType.BACKGROUND to "Latar"
-                                    ).forEach { (subjType, lbl) ->
-                                        val sel = edit.lensBlur.subjectType == subjType
-                                        Text(
-                                            text = lbl,
-                                            color = if (sel) BearColors.PrimaryCyan else BearColors.TextSecondary,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (sel) BearColors.CyanGlow else BearColors.SurfaceElevated)
-                                                .border(0.8.dp, if (sel) BearColors.PrimaryCyan else BearColors.Border, RoundedCornerShape(6.dp))
-                                                .clickable { viewModel.setLensBlurSubjectType(subjType) }
-                                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            LrDivider()
-                            PrecisionSlider(
-                                "Kekuatan Blur",
-                                edit.lensBlur.amount,
-                                0f..100f,
-                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(amount = v)) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Kekuatan Blur") }
-                            )
-                            LrDivider()
-                            LrSectionLabel("Bokeh")
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                listOf(0 to "Bulat", 1 to "Poligon", 2 to "Swirl").forEach { (shapeIdx, shapeLbl) ->
-                                    LrBokehShapeCard(
-                                        shapeIdx = shapeIdx,
-                                        label = shapeLbl,
-                                        selected = edit.lensBlur.bokehShape == shapeIdx,
-                                        onClick = { viewModel.updateEdit(true, "Bentuk Bokeh") { it.copy(lensBlur = it.lensBlur.copy(bokehShape = shapeIdx)) } },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-                            PrecisionSlider(
-                                "Sorotan Bokeh",
-                                edit.lensBlur.bokehBoost,
-                                0f..100f,
-                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(bokehBoost = v)) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Sorotan Bokeh") },
-                                defaultValue = 35f
-                            )
-                            LrDivider()
-                            LrSectionLabel("Rentang Fokus")
-                            PrecisionSlider(
-                                "Transisi (Feather)",
-                                edit.lensBlur.feather,
-                                0f..100f,
-                                { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(feather = v)) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Feather Blur") },
-                                defaultValue = 45f
-                            )
-                            if (edit.lensBlur.mode == LensBlurMode.RADIAL) {
-                                PrecisionSlider(
-                                    "Area Fokus",
-                                    edit.lensBlur.focusRadiusX * 100f,
-                                    8f..65f,
-                                    { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusX = v / 100f, focusRadiusY = v / 100f)) } },
-                                    onValueChangeStart = startHistory,
-                                    onValueChangeFinished = { commitHistory("Ubah Area Fokus Blur") },
-                                    defaultValue = 26f,
-                                    unit = "%"
-                                )
-                            } else if (edit.lensBlur.mode == LensBlurMode.TILT_SHIFT) {
-                                PrecisionSlider(
-                                    "Lebar Fokus",
-                                    edit.lensBlur.focusRadiusY * 100f,
-                                    8f..60f,
-                                    { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(focusRadiusY = v / 100f)) } },
-                                    onValueChangeStart = startHistory,
-                                    onValueChangeFinished = { commitHistory("Ubah Lebar Tilt-Shift") },
-                                    defaultValue = 26f,
-                                    unit = "%"
-                                )
-                                PrecisionSlider(
-                                    "Sudut Tilt",
-                                    edit.lensBlur.tiltAngleDeg,
-                                    -90f..90f,
-                                    { v -> viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(tiltAngleDeg = v)) } },
-                                    onValueChangeStart = startHistory,
-                                    onValueChangeFinished = { commitHistory("Ubah Sudut Tilt-Shift") },
-                                    unit = "°"
-                                )
-                            }
-                            LrDivider()
-                            LrSectionLabel("Bokeh Pro (radius > 0 menggantikan blur di atas)")
-                            Text(
-                                "Deteksi Subjek untuk Bokeh",
-                                color = BearColors.PrimaryCyan,
-                                fontSize = 11.sp,
-                                modifier = Modifier.clickable { viewModel.computeLensBlurSubjectMask() }.padding(vertical = 6.dp)
-                            )
-                            PrecisionSlider(
-                                "Radius Bokeh",
-                                edit.lensBlurRadius,
-                                0f..30f,
-                                { v -> viewModel.updateEdit { it.copy(lensBlurRadius = v) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Radius Bokeh") },
-                                defaultValue = 0f
-                            )
-                            PrecisionSlider(
-                                "Kedalaman Fokus",
-                                edit.lensFocalDepth * 100f,
-                                0f..100f,
-                                { v -> viewModel.updateEdit { it.copy(lensFocalDepth = v / 100f) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Kedalaman Fokus") },
-                                defaultValue = 100f
-                            )
-                            PrecisionSlider(
-                                "Rentang Tajam",
-                                edit.lensFocusRange * 100f,
-                                5f..50f,
-                                { v -> viewModel.updateEdit { it.copy(lensFocusRange = v / 100f) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Rentang Tajam") },
-                                defaultValue = 20f
-                            )
-                            PrecisionSlider(
-                                "Kilau Bokeh",
-                                edit.lensBokehBoost * 100f,
-                                0f..200f,
-                                { v -> viewModel.updateEdit { it.copy(lensBokehBoost = v / 100f) } },
-                                onValueChangeStart = startHistory,
-                                onValueChangeFinished = { commitHistory("Ubah Kilau Bokeh") },
-                                defaultValue = 80f
-                            )
-                            LrDivider()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text("Visualisasi Fokus", color = BearColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                                    Text("Oranye = tajam · Ungu = blur", color = BearColors.TextSecondary, fontSize = 10.sp)
-                                }
-                                Switch(
-                                    checked = edit.lensBlur.visualizeDepth,
-                                    onCheckedChange = { checked ->
-                                        viewModel.updateEdit { it.copy(lensBlur = it.lensBlur.copy(visualizeDepth = checked)) }
-                                    },
-                                    colors = lrSwitchColors
-                                )
-                            }
                         }
                     }
                     EditorTab.HEAL -> Isolate {

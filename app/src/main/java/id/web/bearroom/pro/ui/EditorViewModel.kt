@@ -295,17 +295,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             runCatching {
                 // Bersihkan cache lama jika melebihi 150MB agar penyimpanan internal tidak penuh
                 val inpaintDir = File(getApplication<Application>().filesDir, "inpaint_cache")
-                val maskDir = File(getApplication<Application>().filesDir, "mask_cache")
-                listOf(inpaintDir, maskDir).forEach { dir ->
-                    if (dir.exists() && dir.isDirectory) {
-                        val files = dir.listFiles()
-                        if (files != null && files.sumOf { it.length() } > 150L * 1024 * 1024) {
-                            files.sortBy { it.lastModified() }
-                            for (f in files.take(files.size / 2)) {
-                                runCatching { f.delete() }
-                            }
-                        }
-                    }
+                // Hanya salinan riwayat undo (_vN) yang dibuang; hasil terkini dan mask tidak disentuh
+                val files = inpaintDir.listFiles().orEmpty()
+                var total = files.sumOf { it.length() }
+                val history = files.filter { it.name.matches(Regex(".*_v\\d+\\.png")) }.sortedBy { it.lastModified() }
+                for (f in history) {
+                    if (total <= 150L * 1024 * 1024) break
+                    val size = f.length()
+                    if (f.delete()) total -= size
                 }
             }
             val snapshot = WorkspaceDraftStore.loadSnapshot(getApplication())
@@ -1570,22 +1567,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setLensBlurMode(mode: LensBlurMode) {
-        val currentAmount = _uiState.value.activeEdit.lensBlur.amount
-        val nextAmount = if (mode != LensBlurMode.OFF && currentAmount < 5f) 55f else currentAmount
-        updateEdit(recordHistory = true, historyLabel = "Blur Lensa") {
-            it.copy(lensBlur = it.lensBlur.copy(mode = mode, amount = nextAmount))
-        }
-        if (mode == LensBlurMode.AUTO_SUBJECT) {
-            computeLensBlurSubjectMask()
-        }
-    }
-
     fun setLensBlurSubjectType(type: DetectedObjectType) {
         updateEdit(recordHistory = true, historyLabel = "Subjek Blur: ${type.label}") {
-            it.copy(lensBlur = it.lensBlur.copy(mode = LensBlurMode.AUTO_SUBJECT, subjectType = type))
+            it.copy(lensBlur = it.lensBlur.copy(subjectType = type))
         }
         computeLensBlurSubjectMask()
+    }
+
+    fun clearLensBlurSubjectMask() {
+        val photo = _uiState.value.activePhoto ?: return
+        runCatching { subjectMaskCacheFile(photo.id).delete() }
+        _uiState.update { it.copy(subjectMaskBitmap = null, statusMessage = "Fokus radial aktif") }
     }
 
     fun computeLensBlurSubjectMask() {
@@ -1758,7 +1750,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         EditorTab.EFFECTS -> e.texture != 0f || e.clarity != 0f || e.dehaze != 0f || e.vignetteAmount != 0f || e.grainAmount != 0f || e.lensDistortion != 0f
         EditorTab.DETAIL -> e.sharpenAmount != 0f || e.noiseLuminance != 0f || e.noiseColor != 0f
         EditorTab.MASKING -> e.masks.isNotEmpty()
-        EditorTab.LENS_BLUR -> (e.lensBlur.mode != id.web.bearroom.pro.data.LensBlurMode.OFF && e.lensBlur.amount > 0f) || e.lensBlurRadius > 0f
+        EditorTab.LENS_BLUR -> e.lensBlurRadius > 0f
         EditorTab.HEAL -> eraseUndoStack.isNotEmpty()
         EditorTab.TEXT -> e.textLayers.isNotEmpty()
         EditorTab.PRESETS -> _uiState.value.selectedPresetId != null || _uiState.value.activeLutName != null

@@ -853,13 +853,8 @@ class GlPhotoRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1f(fNoiseLuma, state.noiseLuminance / 100f)
         GLES30.glUniform1f(fNoiseColor, state.noiseColor / 100f)
 
-        // Bokeh Pro menggantikan blur lama supaya tidak menumpuk
-        val blurMode = if (state.lensBlurRadius > 0.1f) 0 else when (state.lensBlur.mode) {
-            LensBlurMode.OFF -> 0
-            LensBlurMode.RADIAL -> 1
-            LensBlurMode.TILT_SHIFT -> 2
-            LensBlurMode.AUTO_SUBJECT -> 3
-        }
+        // Blur lama dinonaktifkan; efek blur hanya dari Radius Bokeh
+        val blurMode = 0
         GLES30.glUniform1i(fBlurMode, blurMode)
         GLES30.glUniform1f(fBlurAmount, state.lensBlur.amount / 100f)
         GLES30.glUniform1f(fBokehBoost, state.lensBlur.bokehBoost / 100f)
